@@ -15,7 +15,8 @@ pub struct Metrics{
 }
 #[derive(Debug,Clone,Copy)]
 struct Frame{body:usize,pc:usize,slot_base:usize,stack_base:usize}
-enum State{Active,Halted,Failed(Diagnostic)}
+// Executing is a poison marker if an embedder catches an unwinding panic.
+enum State{Active,Executing,Halted,Failed(Diagnostic)}
 pub struct Session<'p,'h,S:?Sized,H:?Sized>{
     program:&'p Program,sink:&'h mut S,host:&'h mut H,limits:Limits,
     state:State,metrics:Metrics,
@@ -31,11 +32,36 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
             body:0,pc:0,slot_base:0,stack_base:0})
     }
     pub fn metrics(&self)->Metrics{self.metrics}
+    /// Cancel a paused or not-yet-started session. Cancellation is terminal,
+    /// retains metrics and already delivered effects, and releases VM memory.
+    /// Returns false for a halted, failed or unwind-poisoned session.
+    pub fn cancel(&mut self)->bool{
+        if !matches!(self.state,State::Active){return false;}
+        let span=self.program.bodies()[self.body].code.get(self.pc)
+            .map_or(Span{start:0,end:0},|loc|loc.span);
+        self.state=State::Failed(Diagnostic::new(span,"execution cancelled"));
+        self.release_execution_memory();true
+    }
     /// Execute at most slice instructions, never replenishing global fuel.
     /// A zero-length slice does not execute user code. On an error, all
     /// subsequent calls return the same diagnostic without repeating effects.
     pub fn run_slice(&mut self,slice:u64)->Result<Progress,Diagnostic>{
-        match &self.state{State::Halted=>return Ok(Progress::Halted),State::Failed(e)=>return Err(e.clone()),State::Active=>{}}
+        match &self.state{
+            State::Halted=>return Ok(Progress::Halted),
+            State::Failed(e)=>return Err(e.clone()),
+            State::Executing=>{
+                // A previous slice unwound through a trusted host/sink or
+                // another panic. The PC and operands may be inconsistent.
+                let e=error("execution interrupted by unwind");
+                self.state=State::Failed(e.clone());self.release_execution_memory();
+                return Err(e);
+            }
+            State::Active=>{}
+        }
+        if slice==0{return Ok(Progress::Paused);}
+        // Mark once per slice, not once per instruction. If a callback panics
+        // and the caller catches it, a subsequent call cannot resume the VM.
+        self.state=State::Executing;
         for _ in 0..slice{
             match self.step(){
                 Ok(true)=>{self.state=State::Halted;self.release_execution_memory();return Ok(Progress::Halted);}
@@ -43,6 +69,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 Err(e)=>{self.state=State::Failed(e.clone());self.release_execution_memory();return Err(e);}
             }
         }
+        self.state=State::Active;
         Ok(Progress::Paused)
     }
     fn release_execution_memory(&mut self){self.stack=Vec::new();self.slots=Vec::new();self.frames=Vec::new();}

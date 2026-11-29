@@ -452,3 +452,50 @@ fn large_integer_matches_dispatch_logarithmically_and_evaluate_one_arm(){
     }
     assert!(compile("print(match 0 {0=>1,1=>2,2=>3,3=>4,4=>5,5=>6,6=>7,7=>8,0=>9,_=>0});").unwrap_err().message.contains("duplicate match pattern"));
 }
+
+#[test]
+fn cancel_is_terminal_and_does_not_repeat_delivered_effects(){
+    use ogma::vm::{Limits,Session,Progress,host::Deny};
+    let p=compile("print(1); while true {}").unwrap();
+    let mut out=Vec::new();let mut host=Deny;
+    let mut s=Session::new(&p,Limits::default(),&mut out,&mut host).unwrap();
+    assert_eq!(s.run_slice(2),Ok(Progress::Paused));
+    let before=s.metrics();assert_eq!(before.output_values,1);
+    assert!(s.cancel());assert!(!s.cancel());
+    let e=s.run_slice(0).unwrap_err();assert!(e.message.contains("cancelled"));
+    assert_eq!(s.run_slice(100).unwrap_err(),e);assert_eq!(s.metrics(),before);
+    drop(s);assert_eq!(out,vec![Value::Int(1)]);
+    let p=compile("print(2);").unwrap();
+    let mut s=Session::new(&p,Limits::default(),&mut out,&mut host).unwrap();
+    assert_eq!(s.run_slice(100),Ok(Progress::Halted));assert!(!s.cancel());
+    assert_eq!(s.run_slice(0),Ok(Progress::Halted));
+}
+#[cfg(panic="unwind")]
+#[test]
+fn caught_host_and_sink_panics_poison_the_session(){
+    use ogma::{bytecode::{HostSignature,Type},vm::{Limits,Session,OutputSink,host::{Registry,Deny}}};
+    use std::panic::{catch_unwind,AssertUnwindSafe};
+    let p=compile("extern fn fail()->int; print(fail());").unwrap();
+    let mut host=Registry::new();let mut calls=0;
+    host.register(HostSignature{name:"fail".into(),params:vec![],result:Type::Int},|_|{
+        calls+=1;panic!("host panic")
+    }).unwrap();
+    let mut out=Vec::new();
+    let mut s=Session::new(&p,Limits::default(),&mut out,&mut host).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(||s.run_slice(100))).is_err());
+    let before=s.metrics();assert_eq!(before.host_calls,1);
+    let e=s.run_slice(100).unwrap_err();assert!(e.message.contains("unwind"));
+    assert_eq!(s.run_slice(0).unwrap_err(),e);assert_eq!(s.metrics(),before);
+    drop(s);drop(host);assert_eq!(calls,1);assert!(out.is_empty());
+
+    struct Sink(usize);
+    impl OutputSink for Sink{
+        fn emit(&mut self,_:Value)->Result<(),String>{self.0+=1;panic!("sink panic")}
+    }
+    let p=compile("print(1); print(2);").unwrap();
+    let mut sink=Sink(0);let mut host=Deny;
+    let mut s=Session::new(&p,Limits::default(),&mut sink,&mut host).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(||s.run_slice(100))).is_err());
+    assert!(s.run_slice(100).unwrap_err().message.contains("unwind"));
+    drop(s);assert_eq!(sink.0,1);
+}
