@@ -381,3 +381,27 @@ fn runtime_stack_limit_tracks_executed_paths_not_static_module_maximum(){
     let p=compile("let a: int[];").unwrap();
     assert!(vm::execute_with_limits(&p,Limits{stack:0,..Default::default()}).unwrap_err().message.contains("stack limit"));
 }
+
+#[test]
+fn lexical_slots_are_recycled_without_aliasing_live_values_or_types(){
+    use ogma::{bytecode::codec,vm::{self,Limits}};
+    let mut source=String::new();
+    for i in 0..100{
+        source.push_str(&format!("{{let x = {i}; print(x);}}"));
+    }
+    let p=compile(&source).unwrap();
+    assert_eq!(p.slot_count(),1);
+    let out=vm::execute_with_limits(&p,Limits{slots:1,..Default::default()}).unwrap();
+    assert_eq!(out.output,(0..100).map(Value::Int).collect::<Vec<_>>());
+
+    let source="let x = 10; {let x = 20; print(x);} {let y = true; print(y);} {let z = 30; print(z);} print(x);";
+    let p=compile(source).unwrap();
+    assert_eq!(p.slot_count(),3);
+    assert_eq!(vm::execute(&p,1000).unwrap().output,vec![Value::Int(20),Value::Bool(true),Value::Int(30),Value::Int(10)]);
+
+    let source="for i in 0..2 {let x = match i {0=>7,_=>8}; print(x);} for i in 0..2 {let y = match i {0=>9,_=>10}; print(y);}";
+    let p=compile(source).unwrap();
+    assert_eq!(p.slot_count(),3);
+    assert_eq!(vm::execute(&p,1000).unwrap().output,vec![Value::Int(7),Value::Int(8),Value::Int(9),Value::Int(10)]);
+    assert_eq!(codec::encode(&p).unwrap(),codec::encode(&compile(source).unwrap()).unwrap());
+}
