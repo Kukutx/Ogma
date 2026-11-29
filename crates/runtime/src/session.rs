@@ -8,7 +8,7 @@ use ogma_diagnostics::{Diagnostic,Span};
 pub enum Progress{Paused,Halted}
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct Metrics{
-    pub steps:u64,pub work:usize,pub calls:u64,pub host_calls:usize,pub output_values:usize,
+    pub steps:u64,pub work:usize,pub calls:u64,pub tail_calls:u64,pub host_calls:usize,pub output_values:usize,
     pub string_alloc_bytes:usize,pub array_alloc_elements:usize,
     pub output_string_bytes:usize,pub output_array_elements:usize,
     pub peak_slots:usize,pub peak_stack:usize,pub peak_call_depth:usize,
@@ -19,7 +19,7 @@ struct Frame{body:usize,pc:usize,slot_base:usize,stack_base:usize}
 enum State{Active,Executing,Halted,Failed(Diagnostic)}
 pub struct Session<'p,'h,S:?Sized,H:?Sized>{
     program:&'p Program,sink:&'h mut S,host:&'h mut H,limits:Limits,
-    state:State,metrics:Metrics,
+    state:State,metrics:Metrics,tail_calls:bool,
     frames:Vec<Frame>,slots:Vec<Option<Value>>,stack:Vec<Value>,
     body:usize,pc:usize,slot_base:usize,stack_base:usize,
 }
@@ -28,9 +28,13 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
     pub fn new(program:&'p Program,limits:Limits,sink:&'h mut S,host:&'h mut H)->Result<Self,Diagnostic>{
         if program.slot_count()>limits.slots||program.slot_count()>limits.work{return Err(error("runtime memory limits exceeded"));}
         Ok(Self{program,sink,host,limits,state:State::Active,metrics:Metrics{peak_slots:program.slot_count(),work:program.slot_count(),..Metrics::default()},
-            frames:Vec::new(),slots:vec![None;program.slot_count()],stack:Vec::new(),
+            tail_calls:false,frames:Vec::new(),slots:vec![None;program.slot_count()],stack:Vec::new(),
             body:0,pc:0,slot_base:0,stack_base:0})
     }
+    /// Opt in to proper tail calls for verified Call/Return pairs.
+    /// Fuel counts executed instructions and call depth counts physical frames.
+    /// Default sessions retain the previous resource-limit semantics.
+    pub fn with_tail_calls(mut self)->Self{self.tail_calls=true;self}
     pub fn metrics(&self)->Metrics{self.metrics}
     /// Cancel a paused or not-yet-started session. Cancellation is terminal,
     /// retains metrics and already delivered effects, and releases VM memory.
@@ -161,18 +165,26 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
             }
             Call(target)=>{
                 let callee=&self.program.bodies()[*target];
-                if self.frames.len()>=self.limits.call_depth{return Err(err("call depth limit exceeded"));}
-                let next_base=self.slots.len();
-                let next_total=charge(next_base,callee.slots,self.limits.slots).ok_or_else(||err("slot limit exceeded"))?;
                 let arg_base=self.stack.len().checked_sub(callee.params.len()).filter(|i|*i>=self.stack_base).ok_or_else(||err("argument stack underflow"))?;
                 if self.stack[arg_base..].iter().zip(&callee.params).any(|(v,t)|v.ty()!=*t){return Err(err("argument type mismatch"));}
                 // A function always returns one value; do not start executing
                 // a frame that cannot publish that result to its caller.
                 if arg_base>=self.limits.stack{return Err(err("operand stack limit exceeded"));}
-                self.metrics.work=charge(self.metrics.work,callee.slots,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
+                // The verified return immediately following this call consumes
+                // exactly its result. No other operand may remain in this frame.
+                let tail=self.tail_calls&&!self.frames.is_empty()&&arg_base==self.stack_base&&
+                    callee.result==self.program.bodies()[self.body].result&&
+                    self.program.bodies()[self.body].code.get(self.pc).is_some_and(|l|matches!(l.instruction,Return));
+                if !tail&&self.frames.len()>=self.limits.call_depth{return Err(err("call depth limit exceeded"));}
+                let next_base=if tail{self.slot_base}else{self.slots.len()};
+                let next_total=charge(next_base,callee.slots,self.limits.slots).ok_or_else(||err("slot limit exceeded"))?;
+                let clear=if tail{self.slots.len()-self.slot_base}else{0};
+                let cost=callee.slots.checked_add(clear).ok_or_else(||err("work budget exhausted"))?;
+                self.metrics.work=charge(self.metrics.work,cost,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
+                if tail{self.slots.truncate(next_base);self.metrics.tail_calls+=1;}
                 self.slots.resize(next_total,None);
                 for (i,value) in self.stack.drain(arg_base..).enumerate(){self.slots[next_base+i]=Some(value);}
-                self.frames.push(Frame{body:self.body,pc:self.pc,slot_base:self.slot_base,stack_base:self.stack_base});
+                if !tail{self.frames.push(Frame{body:self.body,pc:self.pc,slot_base:self.slot_base,stack_base:self.stack_base});}
                 self.body=*target;self.pc=0;self.slot_base=next_base;self.stack_base=arg_base;
                 self.metrics.calls+=1;
                 self.metrics.peak_slots=self.metrics.peak_slots.max(next_total);

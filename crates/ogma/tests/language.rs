@@ -499,3 +499,27 @@ fn caught_host_and_sink_panics_poison_the_session(){
     assert!(s.run_slice(100).unwrap_err().message.contains("unwind"));
     drop(s);assert_eq!(sink.0,1);
 }
+
+#[test]
+fn opt_in_tail_calls_reuse_frames_without_weakening_non_tail_limits(){
+    use ogma::vm::{Limits,Session,Progress,host::Deny};
+    let p=compile("fn even(n:int)->bool {if n==0 {return true;} return odd(n-1);} fn odd(n:int)->bool {if n==0 {return false;} return even(n-1);} print(even(10000));").unwrap();
+    let limits=Limits{call_depth:1,slots:1,..Default::default()};
+    let mut out=Vec::new();let mut host=Deny;
+    let mut normal=Session::new(&p,limits,&mut out,&mut host).unwrap();
+    assert!(normal.run_slice(u64::MAX).is_err());drop(normal);
+    let mut session=Session::new(&p,limits,&mut out,&mut host).unwrap().with_tail_calls();
+    loop{if session.run_slice(97).unwrap()==Progress::Halted{break;}}
+    let metrics=session.metrics();assert_eq!(metrics.tail_calls,10000);
+    assert_eq!(metrics.peak_call_depth,1);assert_eq!(metrics.peak_slots,1);
+    drop(session);assert_eq!(out,vec![Value::Bool(true)]);
+    let p=compile("fn sum(n:int)->int {if n==0 {return 0;} return n+sum(n-1);} print(sum(3));").unwrap();
+    let mut out=Vec::new();
+    let mut session=Session::new(&p,Limits{call_depth:1,..Default::default()},&mut out,&mut host).unwrap().with_tail_calls();
+    assert!(session.run_slice(100).unwrap_err().message.contains("call depth"));
+    assert_eq!(session.metrics().tail_calls,0);
+    let p=compile("fn forever(n:int)->int = forever(n); print(forever(1));").unwrap();
+    let mut session=Session::new(&p,Limits{fuel:50,..limits},&mut out,&mut host).unwrap().with_tail_calls();
+    assert!(session.run_slice(100).unwrap_err().message.contains("instruction budget"));
+    assert!(session.metrics().tail_calls>0);
+}
