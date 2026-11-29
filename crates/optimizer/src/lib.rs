@@ -8,7 +8,8 @@ pub trait Pass {
 pub fn optimize(program:&Program,passes:&[&dyn Pass],limits:VerifyLimits)->Result<Program,Diagnostic>{
     // The Pass trait permits custom implementations using different limits.
     // Reverify each result before exposing it to the next pass.
-    let mut current=Program::module(program.bodies().to_vec(),limits)?;
+    if passes.is_empty(){return Program::module(program.bodies().to_vec(),limits);}
+    let mut current=program.clone();
     for pass in passes{
         let transformed=pass.transform(&current,limits)?;
         current=Program::module(transformed.bodies().to_vec(),limits)?;
