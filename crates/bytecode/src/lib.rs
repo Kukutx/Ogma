@@ -21,7 +21,13 @@ pub struct Located { pub instruction: Instruction, pub span: Span }
 #[derive(Debug, Clone)]
 pub struct Body { pub name: String, pub params: Vec<Type>, pub result: Option<Type>, pub code: Vec<Located>, pub slots: usize }
 #[derive(Debug, Clone)]
-pub struct Program { bodies: Vec<Body>, max_stack: usize, source_map:Option<SourceMap> }
+pub struct Program {
+    bodies:std::sync::Arc<[Body]>,
+    max_stack:usize,
+    max_slots:usize,
+    instructions:usize,
+    source_map:Option<SourceMap>,
+}
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyLimits { pub instructions: usize, pub slots: usize, pub stack: usize }
 impl Default for VerifyLimits {
@@ -41,12 +47,14 @@ impl Program {
         let mut host_bytes=0usize;
         let mut host_names=std::collections::BTreeMap::new();
         let mut max_stack = 0;
+        let mut max_slots = 0;
         let mut work=verify::MAX_WORK;
         for (index, body) in bodies.iter().enumerate() {
             total = total.checked_add(body.code.len()).ok_or_else(|| Diagnostic::new(span, "instruction count overflow"))?;
             if total > limits.instructions || body.slots > limits.slots || body.params.len() > 128 || body.name.len()>4096 || body.name.is_empty() || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
                 return Err(Diagnostic::new(span, "invalid body or bytecode size limit"));
             }
+            max_slots=max_slots.max(body.slots);
             for loc in &body.code {
                 if loc.span.start>loc.span.end || loc.span.end>u32::MAX as usize{return Err(Diagnostic::new(loc.span,"invalid source span"));}
                 if let Instruction::HostCall(sig)=&loc.instruction{
@@ -66,7 +74,7 @@ impl Program {
         for body in &bodies{
             max_stack=max_stack.max(Self::verify_body(body,&bodies,limits,&mut work)?);
         }
-        Ok(Self { bodies, max_stack, source_map:None })
+        Ok(Self { bodies:bodies.into(),max_stack,max_slots,instructions:total,source_map:None })
     }
     fn verify_body(body: &Body, bodies: &[Body], limits: VerifyLimits, work:&mut usize) -> Result<usize, Diagnostic> {
         let code = &body.code;
@@ -90,10 +98,22 @@ impl Program {
         }
         verify::verify(body,bodies,limits,work)
     }
+    /// Recheck caller limits against the facts recorded by the verifier.
+    /// Bodies are immutable; no dataflow analysis or code clone is needed.
+    pub fn check_limits(&self,limits:VerifyLimits)->Result<(),Diagnostic>{
+        let span=Span{start:0,end:0};
+        if self.instructions>limits.instructions{return Err(Diagnostic::new(span,"instruction count limit exceeded"));}
+        if self.max_slots>limits.slots{return Err(Diagnostic::new(span,"slot limit exceeded"));}
+        if self.max_stack>limits.stack{return Err(Diagnostic::new(span,"stack limit exceeded"));}
+        Ok(())
+    }
+    pub fn instruction_count(&self)->usize{self.instructions}
+    pub fn max_slots(&self)->usize{self.max_slots}
     pub fn source_map(&self)->Option<&SourceMap>{self.source_map.as_ref()}
     /// Source metadata is optional but must cover every instruction span.
     pub fn with_source_map(mut self,map:SourceMap)->Result<Self,Diagnostic>{
-        for body in &self.bodies{
+        if self.source_map.as_ref().is_some_and(|old|old.shares_storage(&map)){return Ok(self);}
+        for body in self.bodies.iter(){
             for loc in &body.code{
                 if map.locate(loc.span).is_none(){return Err(Diagnostic::new(loc.span,"instruction span outside source map"));}
             }
@@ -169,6 +189,18 @@ mod typed_tests{
         let entry=Body{name:"entry".into(),params:vec![],result:None,slots:0,code:code(vec![Push(Value::Int(1)),Call(1),Pop,Halt])};
         let bad=Body{code:code(vec![Push(Value::Bool(true)),Return]),..callee};
         assert!(Program::module(vec![entry,bad],VerifyLimits::default()).is_err());
+    }
+    #[test]fn shared_verified_program_rechecks_exact_resource_bounds(){
+        use Instruction::*;
+        let program=p(vec![Push(Value::Int(1)),Store(1),Load(1),Pop,Halt],2).unwrap();
+        let clone=program.clone();
+        assert!(std::ptr::eq(program.bodies(),clone.bodies()));
+        assert_eq!((program.instruction_count(),program.max_slots(),program.max_stack()),(5,2,1));
+        assert!(program.check_limits(VerifyLimits{instructions:5,slots:2,stack:1}).is_ok());
+        assert!(program.check_limits(VerifyLimits{instructions:4,slots:2,stack:1}).is_err());
+        assert!(program.check_limits(VerifyLimits{instructions:5,slots:1,stack:1}).is_err());
+        assert!(program.check_limits(VerifyLimits{instructions:5,slots:2,stack:0}).is_err());
+        assert!(Program::module(program.bodies().to_vec(),VerifyLimits{instructions:5,slots:2,stack:1}).is_ok());
     }
     #[test]fn compact_initialization_state_and_bounded_analysis(){
         use Instruction::*;

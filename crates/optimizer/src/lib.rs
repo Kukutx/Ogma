@@ -10,13 +10,16 @@ fn verify_like(bodies:Vec<Body>,limits:VerifyLimits,original:&Program)->Result<P
     match original.source_map(){Some(map)=>verified.with_source_map(map.clone()),None=>Ok(verified)}
 }
 pub fn optimize(program:&Program,passes:&[&dyn Pass],limits:VerifyLimits)->Result<Program,Diagnostic>{
-    // The Pass trait permits custom implementations using different limits.
-    // Reverify each result before exposing it to the next pass.
-    if passes.is_empty(){return verify_like(program.bodies().to_vec(),limits,program);}
+    // A Pass can choose different limits, but cannot create an unverified
+    // Program. Check its recorded verification facts rather than re-running
+    // dataflow or cloning every instruction at each pipeline boundary.
+    if passes.is_empty(){program.check_limits(limits)?;return Ok(program.clone());}
     let mut current=program.clone();
     for pass in passes{
-        let transformed=pass.transform(&current,limits)?;
-        current=verify_like(transformed.bodies().to_vec(),limits,if current.source_map().is_some(){&current}else{&transformed})?;
+        let mut transformed=pass.transform(&current,limits)?;
+        transformed.check_limits(limits)?;
+        if let Some(map)=current.source_map(){transformed=transformed.with_source_map(map.clone())?;}
+        current=transformed;
     }
     Ok(current)
 }
@@ -136,5 +139,19 @@ mod tests{
         assert!(optimize(&program(1),&[&Expand,&Observe(&seen)],limits).is_err());
         assert!(!seen.get());
         assert!(optimize(&program(4),&[],limits).is_err());
+        let original=program(1);
+        let verified=optimize(&original,&[],limits).unwrap();
+        assert!(std::ptr::eq(original.bodies(),verified.bodies()));
+    }
+    #[test]fn a_transform_can_reduce_input_to_tighter_limits(){
+        use ogma_bytecode::Op;
+        let span=Span{start:0,end:0};
+        let p=Program::new(vec![
+            Instruction::Push(Value::Int(1)),Instruction::Push(Value::Int(2)),
+            Instruction::Binary(Op::Add),Instruction::Pop,Instruction::Halt,
+        ].into_iter().map(|instruction|Located{instruction,span}).collect(),0,VerifyLimits::default()).unwrap();
+        let reduced=optimize(&p,&[&ConstantFold],VerifyLimits{instructions:3,slots:0,stack:1}).unwrap();
+        assert_eq!(reduced.instruction_count(),3);
+        assert_eq!(reduced.max_stack(),1);
     }
 }

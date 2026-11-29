@@ -55,6 +55,8 @@ impl SourceMap{
         let line=file.lines.partition_point(|offset|(*offset as usize)<=local.start);
         Some(Location{source:&file.name,span:local,line,byte_column:local.start-file.lines[line-1] as usize+1})
     }
+    /// Identical immutable backing; mutation of either clone uses copy-on-write.
+    pub fn shares_storage(&self,other:&Self)->bool{Arc::ptr_eq(&self.files,&other.files)}
     pub fn annotate(&self,diagnostic:Diagnostic)->Diagnostic{
         match self.locate(diagnostic.span){
             Some(loc)=>Diagnostic::new(diagnostic.span,format!("{}:{}:{}: {}",loc.source,loc.line,loc.byte_column,diagnostic.message)),
