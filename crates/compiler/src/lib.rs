@@ -70,8 +70,12 @@ impl<'a> Compiler<'a> {
                 if self.scopes.last().unwrap().contains_key(name) { return Err(Diagnostic::new(s.span, format!("duplicate variable {name}"))); }
                 let actual = if let Some(e) = init { self.expr(e)? } else {
                     let ty = ty.ok_or_else(|| Diagnostic::new(s.span, "let requires an initializer"))?;
-                    let v = match ty { Type::Int => Value::Int(0), Type::Float => Value::Float(0.0), Type::Bool => Value::Bool(false), Type::Char => Value::Char('\0'), Type::String => Value::String("".into()) };
-                    self.emit(Push(v), s.span); ty
+                    if let Type::Array(element)=ty{self.emit(MakeArray(element,0),s.span);}
+                    else{
+                        let v=match ty{Type::Int=>Value::Int(0),Type::Float=>Value::Float(0.0),Type::Bool=>Value::Bool(false),Type::Char=>Value::Char('\0'),Type::String=>Value::String("".into()),Type::Array(_)=>unreachable!()};
+                        self.emit(Push(v),s.span);
+                    }
+                    ty
                 };
                 let target = ty.unwrap_or(actual);
                 self.coerce(actual, target, s.span)?;
@@ -114,6 +118,25 @@ impl<'a> Compiler<'a> {
         let ty = match &e.kind {
             ExprKind::Literal(v) => { self.emit(Push(v.clone()), e.span); v.ty() }
             ExprKind::Name(name) => { let (slot, ty) = self.lookup(name, e.span)?; self.emit(Load(slot), e.span); ty }
+            ExprKind::Array(values)=>{
+                let mut element=None;
+                for item in values{
+                    let scalar=self.expr(item)?.scalar().ok_or_else(||Diagnostic::new(item.span,"nested arrays are not supported"))?;
+                    if element.is_some_and(|s|s!=scalar){return Err(Diagnostic::new(item.span,"array elements must have one type"));}
+                    element=Some(scalar);
+                }
+                let element=element.ok_or_else(||Diagnostic::new(e.span,"empty array literal"))?;
+                self.emit(MakeArray(element,values.len()),e.span);Type::Array(element)
+            }
+            ExprKind::Index(array,index)=>{
+                let Type::Array(element)=self.expr(array)? else{return Err(Diagnostic::new(array.span,"index requires array"));};
+                if self.expr(index)?!=Type::Int{return Err(Diagnostic::new(index.span,"array index must be int"));}
+                self.emit(Index,e.span);element.ty()
+            }
+            ExprKind::Length(array)=>{
+                if !matches!(self.expr(array)?,Type::Array(_)){return Err(Diagnostic::new(array.span,"len requires array"));}
+                self.emit(Length,e.span);Type::Int
+            }
             ExprKind::Call(name,args) => {
                 let sig=self.signatures.get(name).cloned().ok_or_else(||Diagnostic::new(e.span,format!("unknown function {name}")))?;
                 if args.len()!=sig.params.len() {return Err(Diagnostic::new(e.span,"incorrect argument count"));}

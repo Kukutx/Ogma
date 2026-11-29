@@ -3,8 +3,8 @@ use crate::{Diagnostic, Span};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Int(i64), Float(f64), Bool(bool), Char(char), String(String), Ident(String),
-    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Print, If, Else, While, Fn, Return, Import,
-    LBrace, RBrace, LParen, RParen, Semi, Assign, Comma, Colon, Arrow, Dot,
+    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Print, If, Else, While, Fn, Return, Import, Len,
+    LBrace, RBrace, LParen, RParen, LBracket, RBracket, Semi, Assign, Comma, Colon, Arrow, Dot,
     Plus, Minus, Star, Slash, Percent, Bang, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Eof,
 }
 #[derive(Debug, Clone)]
@@ -46,7 +46,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 match &source[start..i] {
                     "int" => Kind::IntTy, "float" => Kind::FloatTy, "bool" => Kind::BoolTy,
                     "char" => Kind::CharTy, "string" => Kind::StringTy, "let" => Kind::Let, "print" => Kind::Print,
-                    "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "return" => Kind::Return, "import" => Kind::Import,
+                    "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "return" => Kind::Return, "import" => Kind::Import, "len" => Kind::Len,
                     "true" | "True" => Kind::Bool(true), "false" | "False" => Kind::Bool(false),
                     s => Kind::Ident(s.to_owned()),
                 }
@@ -81,7 +81,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 if b.get(i) != Some(&b'\'') { return Err(Diagnostic::new(Span { start, end: i }, "expected closing quote")); }
                 i += 1; Kind::Char(v)
             }
-            b'{' => Kind::LBrace, b'}' => Kind::RBrace, b'(' => Kind::LParen, b')' => Kind::RParen,
+            b'[' => Kind::LBracket, b']' => Kind::RBracket, b'{' => Kind::LBrace, b'}' => Kind::RBrace, b'(' => Kind::LParen, b')' => Kind::RParen,
             b';' => Kind::Semi, b'+' => Kind::Plus, b'-' if b.get(i) == Some(&b'>') => { i += 1; Kind::Arrow }, b'-' => Kind::Minus, b',' => Kind::Comma, b':' => Kind::Colon, b'.' => Kind::Dot, b'*' => Kind::Star,
             b'/' => Kind::Slash, b'%' => Kind::Percent,
             b'=' if b.get(i) == Some(&b'=') => { i += 1; Kind::Eq }

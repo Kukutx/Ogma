@@ -2,17 +2,37 @@ use crate::{Diagnostic, Span};
 use crate::lexer::{Kind, Token};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Type { Int, Float, Bool, Char, String }
+pub enum Type { Int, Float, Bool, Char, String, Array(Scalar) }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Scalar{Int,Float,Bool,Char,String}
+impl Scalar{
+    pub fn ty(self)->Type{match self{Self::Int=>Type::Int,Self::Float=>Type::Float,Self::Bool=>Type::Bool,Self::Char=>Type::Char,Self::String=>Type::String}}
+}
+impl Type{
+    pub fn scalar(self)->Option<Scalar>{Some(match self{Self::Int=>Scalar::Int,Self::Float=>Scalar::Float,Self::Bool=>Scalar::Bool,Self::Char=>Scalar::Char,Self::String=>Scalar::String,Self::Array(_)=>return None})}
+}
+pub const MAX_ARRAY_ELEMENTS:usize=1024;
+#[derive(Debug,Clone,PartialEq)]
+pub struct Array{element:Scalar,values:std::sync::Arc<[Value]>}
+impl Array{
+    pub fn new(element:Scalar,values:Vec<Value>)->Result<Self,&'static str>{
+        if values.len()>MAX_ARRAY_ELEMENTS{return Err("array length limit exceeded");}
+        if values.iter().any(|v|v.ty()!=element.ty()){return Err("array element type mismatch");}
+        Ok(Self{element,values:values.into()})
+    }
+    pub fn element(&self)->Scalar{self.element}
+    pub fn values(&self)->&[Value]{&self.values}
+}
 pub const MAX_STRING_BYTES: usize = 65_536;
 #[derive(Debug, Clone, PartialEq)]
-pub enum Value { Int(i64), Float(f64), Bool(bool), Char(char), String(std::sync::Arc<str>) }
+pub enum Value { Int(i64), Float(f64), Bool(bool), Char(char), String(std::sync::Arc<str>), Array(Array) }
 impl Value {
-    pub fn string_bytes(&self)->usize { if let Self::String(s)=self {s.len()} else {0} }
-    pub fn ty(&self) -> Type { match self { Self::Int(_) => Type::Int, Self::Float(_) => Type::Float, Self::Bool(_) => Type::Bool, Self::Char(_) => Type::Char, Self::String(_) => Type::String } }
+    pub fn string_bytes(&self)->usize { match self{Self::String(s)=>s.len(),Self::Array(a)=>a.values().iter().map(Value::string_bytes).sum(),_=>0} }
+    pub fn ty(&self) -> Type { match self { Self::Int(_) => Type::Int, Self::Float(_) => Type::Float, Self::Bool(_) => Type::Bool, Self::Char(_) => Type::Char, Self::String(_) => Type::String, Self::Array(a)=>Type::Array(a.element()) } }
 }
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Int(x) => write!(f,"{x}"), Self::Float(x) => write!(f,"{x}"), Self::Bool(x) => write!(f,"{x}"), Self::Char(x) => write!(f,"{x}"), Self::String(x) => write!(f,"{x}") }
+        match self { Self::Int(x) => write!(f,"{x}"), Self::Float(x) => write!(f,"{x}"), Self::Bool(x) => write!(f,"{x}"), Self::Char(x) => write!(f,"{x}"), Self::String(x) => write!(f,"{x}"), Self::Array(a)=>{write!(f,"[")?;for (i,v) in a.values().iter().enumerate(){if i!=0{write!(f,", ")?;}write!(f,"{v}")?;}write!(f,"]")} }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +40,7 @@ pub enum Op { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Neg, Not
 #[derive(Debug, Clone)]
 pub struct Expr { pub kind: ExprKind, pub span: Span }
 #[derive(Debug, Clone)]
-pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
+pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Array(Vec<Expr>), Index(Box<Expr>,Box<Expr>), Length(Box<Expr>), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
 #[derive(Debug, Clone)]
 pub struct Stmt { pub kind: StmtKind, pub span: Span }
 #[derive(Debug, Clone)]
@@ -72,7 +92,8 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type, Diagnostic> {
         let t = self.next();
-        match t.kind { Kind::IntTy => Ok(Type::Int), Kind::FloatTy => Ok(Type::Float), Kind::BoolTy => Ok(Type::Bool), Kind::CharTy => Ok(Type::Char), Kind::StringTy => Ok(Type::String), _ => Err(Diagnostic::new(t.span, "expected type")) }
+        let scalar=match t.kind { Kind::IntTy=>Scalar::Int,Kind::FloatTy=>Scalar::Float,Kind::BoolTy=>Scalar::Bool,Kind::CharTy=>Scalar::Char,Kind::StringTy=>Scalar::String,_=>return Err(Diagnostic::new(t.span,"expected type")) };
+        if self.eat(&Kind::LBracket){self.expect(&Kind::RBracket)?;Ok(Type::Array(scalar))}else{Ok(scalar.ty())}
     }
     fn statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.current().span.start;
@@ -107,7 +128,7 @@ impl Parser {
                 return Ok(Stmt { span: Span { start, end: body.span.end }, kind: StmtKind::While(condition, body) });
             }
             Kind::IntTy | Kind::FloatTy | Kind::BoolTy | Kind::CharTy | Kind::StringTy | Kind::Let => {
-                let ty = match self.next().kind { Kind::IntTy => Some(Type::Int), Kind::FloatTy => Some(Type::Float), Kind::BoolTy => Some(Type::Bool), Kind::CharTy => Some(Type::Char), Kind::StringTy => Some(Type::String), _ => None };
+                let ty=if self.eat(&Kind::Let){None}else{Some(self.ty()?)};
                 let tok = self.next();
                 let Kind::Ident(name) = tok.kind else { return Err(Diagnostic::new(tok.span, "expected variable name")); };
                 let init = if self.eat(&Kind::Assign) { Some(self.expr(0)?) } else { None };
@@ -128,6 +149,21 @@ impl Parser {
         let kind = match tok.kind {
             Kind::Int(v) => ExprKind::Literal(Value::Int(v)), Kind::Float(v) => ExprKind::Literal(Value::Float(v)),
             Kind::Bool(v) => ExprKind::Literal(Value::Bool(v)), Kind::Char(v) => ExprKind::Literal(Value::Char(v)), Kind::String(v) => ExprKind::Literal(Value::String(v.into())),
+            Kind::LBracket => {
+                let mut values=Vec::new();
+                if self.at(&Kind::RBracket){return Err(Diagnostic::new(tok.span,"empty array literal requires a typed declaration"));}
+                loop{
+                    if values.len()>=MAX_ARRAY_ELEMENTS{return Err(Diagnostic::new(tok.span,"array length limit exceeded"));}
+                    values.push(self.expr(0)?);
+                    if !self.eat(&Kind::Comma){break;}
+                }
+                let end=self.expect(&Kind::RBracket)?.span.end;
+                return self.binary_tail(Expr{kind:ExprKind::Array(values),span:Span{start:tok.span.start,end}},min);
+            }
+            Kind::Len => {
+                self.expect(&Kind::LParen)?;let inner=self.expr(0)?;let end=self.expect(&Kind::RParen)?.span.end;
+                return self.binary_tail(Expr{kind:ExprKind::Length(Box::new(inner)),span:Span{start:tok.span.start,end}},min);
+            }
             Kind::Ident(mut v) => {
                 let qualified=self.eat(&Kind::Dot);
                 if qualified { v.push('.'); v.push_str(&self.name()?); }
@@ -164,7 +200,13 @@ impl Parser {
     }
     fn binary_tail(&mut self, mut lhs: Expr, min: u8) -> Result<Expr, Diagnostic> {
         let mut count = 0;
-        while let Some((op, precedence)) = binary(&self.current().kind) {
+        loop {
+            if self.eat(&Kind::LBracket){
+                count+=1;if count>128{return Err(Diagnostic::new(lhs.span,"expression chain too long"));}
+                let index=self.expr(0)?;let end=self.expect(&Kind::RBracket)?.span.end;let start=lhs.span.start;
+                lhs=Expr{kind:ExprKind::Index(Box::new(lhs),Box::new(index)),span:Span{start,end}};continue;
+            }
+            let Some((op,precedence))=binary(&self.current().kind)else{break;};
             if precedence < min { break; }
             count += 1;
             if count > 128 { return Err(Diagnostic::new(self.current().span, "expression chain too long")); }

@@ -59,6 +59,20 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                 }
                 Unary(op)=>{let t=pop(&mut state)?;state.stack.push(types::unary(*op,t).ok_or_else(||err("invalid unary operand type"))?);}
                 Binary(op)=>{let b=pop(&mut state)?;let a=pop(&mut state)?;state.stack.push(types::binary(*op,a,b).ok_or_else(||err("invalid binary operand types"))?);}
+                MakeArray(element,n)=>{
+                    charge(work,*n,loc)?;
+                    for _ in 0..*n{if pop(&mut state)?!=element.ty(){return Err(err("array element type mismatch"));}}
+                    state.stack.push(Type::Array(*element));
+                }
+                Index=>{
+                    if pop(&mut state)?!=Type::Int{return Err(err("array index must be int"));}
+                    let Type::Array(element)=pop(&mut state)? else{return Err(err("index requires array"));};
+                    state.stack.push(element.ty());
+                }
+                Length=>{
+                    if !matches!(pop(&mut state)?,Type::Array(_)){return Err(err("len requires array"));}
+                    state.stack.push(Type::Int);
+                }
                 Jump(t)=>{successors[0]=Some(*t);break;}
                 JumpFalse(t)=>{
                     if pop(&mut state)?!=Type::Bool{return Err(err("branch condition must be bool"));}

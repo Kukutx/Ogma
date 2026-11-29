@@ -4,8 +4,8 @@ use pyc_bytecode::{Instruction, Program, Value, eval};
 #[derive(Debug, PartialEq)]
 pub struct Outcome { pub output: Vec<Value>, pub steps: u64 }
 #[derive(Debug, Clone, Copy)]
-pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize, pub string_alloc_bytes: usize, pub output_bytes: usize }
-impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128, string_alloc_bytes: 8*1024*1024, output_bytes: 8*1024*1024 } } }
+pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize, pub string_alloc_bytes: usize, pub output_bytes: usize, pub array_alloc_elements:usize, pub output_array_elements:usize }
+impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128, string_alloc_bytes: 8*1024*1024, output_bytes: 8*1024*1024, array_alloc_elements:262_144, output_array_elements:262_144 } } }
 pub fn execute(program: &Program, fuel: u64) -> Result<Outcome, Diagnostic> {
     execute_with_limits(program, Limits { fuel, ..Limits::default() })
 }
@@ -34,6 +34,8 @@ pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut 
     let mut slots = vec![None; program.slot_count()];
     let mut stack = Vec::with_capacity(program.max_stack());
     let mut output_count=0usize;
+    let mut array_alloc=0usize;
+    let mut output_elements=0usize;
     let mut string_alloc=0usize;
     let mut output_bytes=0usize;
     let mut steps = 0;
@@ -61,12 +63,31 @@ pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut 
                 }
                 stack.push(eval::binary(op, a, b).map_err(err)?);
             }
+            MakeArray(element,n)=>{
+                let start=stack.len().checked_sub(n).filter(|i|*i>=base).ok_or_else(||err("array stack underflow"))?;
+                array_alloc=array_alloc.checked_add(n).filter(|n|*n<=limits.array_alloc_elements).ok_or_else(||err("array allocation budget exhausted"))?;
+                let array=pyc_bytecode::Array::new(element,stack.split_off(start)).map_err(err)?;
+                stack.push(Value::Array(array));
+            }
+            Index=>{
+                let Some(Value::Int(index))=stack.pop()else{return Err(err("array index must be int"));};
+                let Some(Value::Array(array))=stack.pop()else{return Err(err("index requires array"));};
+                let index=usize::try_from(index).map_err(|_|err("array index out of bounds"))?;
+                stack.push(array.values().get(index).cloned().ok_or_else(||err("array index out of bounds"))?);
+            }
+            Length=>{
+                let Some(Value::Array(array))=stack.pop()else{return Err(err("len requires array"));};
+                stack.push(Value::Int(array.values().len() as i64));
+            }
             Jump(target) => pc = target,
             JumpFalse(target) => match stack.pop() { Some(Value::Bool(false)) => pc = target, Some(Value::Bool(true)) => {}, _ => return Err(err("invalid condition")) },
             Pop => { stack.pop().ok_or_else(|| err("stack underflow"))?; }
             Print => {
                 if output_count >= limits.output_values { return Err(err("output limit exceeded")); }
                 let value=stack.pop().ok_or_else(||err("stack underflow"))?;
+                if let Value::Array(a)=&value{
+                    output_elements=output_elements.checked_add(a.values().len()).filter(|n|*n<=limits.output_array_elements).ok_or_else(||err("output array element limit exceeded"))?;
+                }
                 output_bytes=output_bytes.checked_add(value.string_bytes()).filter(|n|*n<=limits.output_bytes).ok_or_else(||err("output byte limit exceeded"))?;
                 sink.emit(value).map_err(|message|Diagnostic::new(loc.span,format!("host output: {message}")))?;
                 output_count+=1;

@@ -5,6 +5,7 @@ pub fn unary(op:Op,t:Type)->Option<Type>{
     match op{Op::Neg if numeric(t)=>Some(t),Op::Not if t==Type::Bool=>Some(t),_=>None}
 }
 pub fn binary(op:Op,a:Type,b:Type)->Option<Type>{
+    if matches!(a,Type::Array(_))||matches!(b,Type::Array(_)){return None;}
     let numbers=numeric(a)&&numeric(b);
     match op{
         Op::Add if a==Type::String&&b==Type::String=>Some(Type::String),

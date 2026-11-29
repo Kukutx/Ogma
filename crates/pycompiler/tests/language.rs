@@ -114,3 +114,22 @@ fn string_limits_and_errors(){
     assert!(compile("print(\"unclosed);").is_err());
     let large=format!("print(\"{}\");","x".repeat(65537));assert!(compile(&large).is_err());
 }
+
+#[test]
+fn arrays_functions_and_roundtrip(){
+    use pycompiler::bytecode::{codec,VerifyLimits};
+    let src=r#"fn sum(a: int[]) -> int {let i=0;let total=0;while i<len(a) {total=total+a[i];i=i+1;}return total;} int[] empty;print(len(empty));let values=[1,2,3*4];print(sum(values));print(["你好","Rust"][1]);"#;
+    let expected=vec![Value::Int(0),Value::Int(15),Value::String("Rust".into())];
+    let p=pycompiler::compile_optimized(src).unwrap();let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
+    assert_eq!(pycompiler::vm::execute(&decoded,1000).unwrap().output,expected);
+    assert_eq!(run(src,1000).unwrap().output,expected);
+    assert_eq!(codec::encode(&decoded).unwrap(),bytes);
+}
+#[test]
+fn array_bounds_types_and_budgets(){
+    use pycompiler::vm::{Limits,execute_with_limits};
+    for src in ["let x=[];","let x=[1,true];","let x=[[1]];","print([1][true]);","print(len(1));","print([1]==[1]);","fn f(x: int[]) -> int {return len(x);} print(f([true]));"]{assert!(compile(src).is_err(),"{src}");}
+    for src in ["print([1][-1]);","print([1][1]);","int[] x; print(x[0]);"]{assert!(run(src,100).unwrap_err().message.contains("out of bounds"));}
+    let p=compile("while true {let x=[1,2];}").unwrap();assert!(execute_with_limits(&p,Limits{array_alloc_elements:3,..Default::default()}).unwrap_err().message.contains("allocation budget"));
+    let p=compile("print([1,2]);print([3,4]);").unwrap();assert!(execute_with_limits(&p,Limits{output_array_elements:3,..Default::default()}).unwrap_err().message.contains("output array element"));
+}

@@ -29,3 +29,6 @@ jobs:
       - run: cargo run -p pyc-cli -- run examples/strings.pyc
       - run: cargo run -p pyc-cli -- build examples/strings.pyc strings.pycb
       - run: cargo run -p pyc-cli -- exec strings.pycb
+      - run: cargo run -p pyc-cli -- run examples/arrays.pyc
+      - run: cargo run -p pyc-cli -- build-opt examples/arrays.pyc arrays.pycb
+      - run: cargo run -p pyc-cli -- exec arrays.pycb

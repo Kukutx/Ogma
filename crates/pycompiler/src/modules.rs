@@ -93,7 +93,9 @@ impl Namespace<'_>{
                 }else{return Err(error(e.span,self.name,format!("unknown local function {n}")));}
                 for arg in args{self.expr(arg)?;}
             }
-            ExprKind::Unary(_,inner)=>self.expr(inner)?,
+            ExprKind::Array(items)=>{for item in items{self.expr(item)?;}}
+            ExprKind::Index(a,b)=>{self.expr(a)?;self.expr(b)?;}
+            ExprKind::Length(inner)|ExprKind::Unary(_,inner)=>self.expr(inner)?,
             ExprKind::Binary(_,a,b)=>{self.expr(a)?;self.expr(b)?;}
             ExprKind::Literal(_)|ExprKind::Name(_)=>{}
         }

@@ -3,9 +3,9 @@ pub mod eval;
 pub mod types;
 mod verify;
 use pyc_diagnostics::{Diagnostic, Span};
-pub use pyc_syntax::parser::{Op, Value, Type, MAX_STRING_BYTES};
+pub use pyc_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS};
 #[derive(Debug, Clone)]
-pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt }
+pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), Index, Length }
 #[derive(Debug, Clone)]
 pub struct Located { pub instruction: Instruction, pub span: Span }
 #[derive(Debug, Clone)]
@@ -57,6 +57,8 @@ impl Program {
                 Call(i) if i == 0 || i >= bodies.len() => return Err(Diagnostic::new(loc.span, "invalid call target")),
                 Return if body.result.is_none() => return Err(Diagnostic::new(loc.span, "return in entry body")),
                 Halt if body.result.is_some() => return Err(Diagnostic::new(loc.span, "halt in function")),
+                Push(Value::Array(_))=>return Err(Diagnostic::new(loc.span,"array constants must use MakeArray")),
+                MakeArray(_,n) if n>MAX_ARRAY_ELEMENTS=>return Err(Diagnostic::new(loc.span,"array length limit exceeded")),
                 Push(Value::Float(x)) if !x.is_finite() => return Err(Diagnostic::new(loc.span, "non-finite constant")),
                 Unary(op) if !matches!(op, Op::Neg | Op::Not) => return Err(Diagnostic::new(loc.span, "invalid unary opcode")),
                 Binary(op) if matches!(op, Op::Neg | Op::Not | Op::And | Op::Or) => return Err(Diagnostic::new(loc.span, "invalid binary opcode")),

@@ -1,0 +1,6 @@
+fn sum(a: int[]) -> int {
+    let i=0; let total=0;
+    while i<len(a) { total=total+a[i]; i=i+1; }
+    return total;
+}
+print(sum([1,2,3,4]));
