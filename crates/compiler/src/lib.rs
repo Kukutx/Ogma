@@ -38,12 +38,36 @@ pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
     }
     Program::module(bodies,VerifyLimits::default())
 }
-struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type,bool)>>, slots:usize, signatures:&'a HashMap<String,Signature>, result:Option<Type>, loops:Vec<LoopEdges> }
+struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type,bool)>>, slots:usize, free_slots:[Vec<usize>;10], signatures:&'a HashMap<String,Signature>, result:Option<Type>, loops:Vec<LoopEdges> }
 #[derive(Default)]
 struct LoopEdges{breaks:Vec<usize>,continues:Vec<usize>}
 impl<'a> Compiler<'a> {
     fn new(signatures:&'a HashMap<String,Signature>, result:Option<Type>)->Self {
-        Self {code:vec![],scopes:vec![HashMap::new()],slots:0,signatures,result,loops:Vec::new()}
+        Self {code:vec![],scopes:vec![HashMap::new()],slots:0,free_slots:std::array::from_fn(|_|Vec::new()),signatures,result,loops:Vec::new()}
+    }
+    // The verifier requires one static type per slot throughout a body.
+    // Recycle only slots of that exact type, after lexical ownership ends.
+    fn slot_class(ty:Type)->usize{
+        use ogma_syntax::parser::Scalar;
+        match ty{
+            Type::Int=>0,Type::Float=>1,Type::Bool=>2,Type::Char=>3,Type::String=>4,
+            Type::Array(Scalar::Int)=>5,Type::Array(Scalar::Float)=>6,Type::Array(Scalar::Bool)=>7,
+            Type::Array(Scalar::Char)=>8,Type::Array(Scalar::String)=>9,
+        }
+    }
+    fn allocate_slot(&mut self,ty:Type)->usize{
+        if let Some(slot)=self.free_slots[Self::slot_class(ty)].pop(){return slot;}
+        let slot=self.slots;self.slots+=1;slot
+    }
+    fn release_slot(&mut self,slot:usize,ty:Type){
+        self.free_slots[Self::slot_class(ty)].push(slot);
+    }
+    fn close_scope(&mut self){
+        let scope=self.scopes.pop().expect("compiler scope stack");
+        let mut slots:Vec<_>=scope.into_values().map(|(slot,ty,_)|(slot,ty)).collect();
+        // HashMap iteration order must not affect emitted bytecode.
+        slots.sort_unstable_by_key(|(slot,_)|*slot);
+        for (slot,ty) in slots.into_iter().rev(){self.release_slot(slot,ty);}
     }
     fn emit(&mut self, instruction: Instruction, span: Span) -> usize {
         let i = self.code.len(); self.code.push(Located { instruction, span }); i
@@ -93,7 +117,7 @@ impl<'a> Compiler<'a> {
                 };
                 let target = ty.unwrap_or(actual);
                 self.coerce(actual, target, s.span)?;
-                let slot = self.slots; self.slots += 1;
+                let slot = self.allocate_slot(target);
                 self.scopes.last_mut().unwrap().insert(name.clone(), (slot, target,*mutable));
                 self.emit(Store(slot), s.span);
             }
@@ -107,7 +131,7 @@ impl<'a> Compiler<'a> {
             StmtKind::Block(stmts) => {
                 self.scopes.push(HashMap::new());
                 for stmt in stmts { self.stmt(stmt)?; }
-                self.scopes.pop();
+                self.close_scope();
             }
             StmtKind::If(cond, yes, no) => {
                 self.condition(cond)?;
@@ -134,9 +158,9 @@ impl<'a> Compiler<'a> {
             }
             StmtKind::For(name,low,high,body)=>{
                 if self.expr(low)?!=Type::Int{return Err(Diagnostic::new(low.span,"range start must be int"));}
-                let index=self.slots;self.slots+=1;self.emit(Store(index),low.span);
+                let index=self.allocate_slot(Type::Int);self.emit(Store(index),low.span);
                 if self.expr(high)?!=Type::Int{return Err(Diagnostic::new(high.span,"range end must be int"));}
-                let limit=self.slots;self.slots+=1;self.emit(Store(limit),high.span);
+                let limit=self.allocate_slot(Type::Int);self.emit(Store(limit),high.span);
                 self.scopes.push(HashMap::new());
                 self.scopes.last_mut().unwrap().insert(name.clone(),(index,Type::Int,false));
                 let start=self.code.len();self.emit(Load(index),s.span);self.emit(Load(limit),s.span);self.emit(Binary(Op::Lt),s.span);
@@ -144,7 +168,8 @@ impl<'a> Compiler<'a> {
                 self.loops.push(LoopEdges::default());self.stmt(body)?;
                 let increment=self.code.len();
                 self.emit(Load(index),s.span);self.emit(Push(Value::Int(1)),s.span);self.emit(Binary(Op::Add),s.span);self.emit(Store(index),s.span);
-                self.emit(Jump(start),s.span);self.patch(end);self.close_loop(increment);self.scopes.pop();
+                self.emit(Jump(start),s.span);self.patch(end);self.close_loop(increment);self.close_scope();
+                self.release_slot(limit,Type::Int);
             }
         }
         Ok(())
@@ -176,7 +201,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 if !complete{return Err(Diagnostic::new(e.span,"non-exhaustive match"));}
-                let slot=self.slots;self.slots+=1;self.emit(Store(slot),subject.span);
+                let slot=self.allocate_slot(ty);self.emit(Store(slot),subject.span);
                 let mut result=None;let mut ends=Vec::new();
                 for (i,(pattern,arm)) in arms.iter().enumerate(){
                     let last=i+1==arms.len();
@@ -191,6 +216,7 @@ impl<'a> Compiler<'a> {
                     if let Some(fail)=fail{ends.push(self.emit(Jump(0),arm.span));self.patch(fail);}
                 }
                 for edge in ends{self.patch(edge);}
+                self.release_slot(slot,ty);
                 result.ok_or_else(||Diagnostic::new(e.span,"empty match"))?
             }
             ExprKind::Conditional(condition,yes,no)=>{
