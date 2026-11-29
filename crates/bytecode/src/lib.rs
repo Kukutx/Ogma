@@ -44,10 +44,11 @@ impl Program {
         let mut work=verify::MAX_WORK;
         for (index, body) in bodies.iter().enumerate() {
             total = total.checked_add(body.code.len()).ok_or_else(|| Diagnostic::new(span, "instruction count overflow"))?;
-            if total > limits.instructions || body.slots > limits.slots || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
+            if total > limits.instructions || body.slots > limits.slots || body.params.len() > 128 || body.name.len()>4096 || body.name.is_empty() || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
                 return Err(Diagnostic::new(span, "invalid body or bytecode size limit"));
             }
             for loc in &body.code {
+                if loc.span.start>loc.span.end || loc.span.end>u32::MAX as usize{return Err(Diagnostic::new(loc.span,"invalid source span"));}
                 if let Instruction::HostCall(sig)=&loc.instruction{
                     if !sig.valid(){return Err(Diagnostic::new(loc.span,"invalid host signature"));}
                     host_bytes=host_bytes.checked_add(sig.name.len()+sig.params.len()+1).filter(|n|*n<=8*1024*1024).ok_or_else(||Diagnostic::new(loc.span,"host signature budget exceeded"))?;
@@ -60,7 +61,10 @@ impl Program {
                     if s.len()>MAX_STRING_BYTES || string_bytes>8*1024*1024 {return Err(Diagnostic::new(loc.span,"string constant limit exceeded"));}
                 }
             }
-            max_stack = max_stack.max(Self::verify_body(body, &bodies, limits, &mut work)?);
+        }
+        // Check metadata for every callee before running any dataflow analysis.
+        for body in &bodies{
+            max_stack=max_stack.max(Self::verify_body(body,&bodies,limits,&mut work)?);
         }
         Ok(Self { bodies, max_stack })
     }

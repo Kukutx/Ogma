@@ -215,3 +215,24 @@ fn shared_cfg_prunes_dead_paths_without_changing_faults(){
         assert_eq!(vm::execute(&p,2000).unwrap().output,vm::execute(&q,2000).unwrap().output);
     }
 }
+
+#[test]
+fn rejects_combined_expression_depth_and_slot_type_conflicts(){
+    let mut expression="1".to_string();
+    for _ in 0..3{expression=format!("({expression}{})","+1".repeat(60));}
+    let src=format!("print({expression});");
+    assert!(compile(&src).unwrap_err().message.contains("expression tree depth"));
+    use pycompiler::bytecode::{Instruction::*,Located,Program,VerifyLimits};
+    let ops=vec![Push(Value::Bool(true)),JumpFalse(5),Push(Value::Int(1)),Store(0),Jump(7),Push(Value::Bool(true)),Store(0),Halt];
+    let code=ops.into_iter().map(|instruction|Located{instruction,span:pycompiler::Span{start:0,end:0}}).collect();
+    assert!(Program::new(code,1,VerifyLimits::default()).is_err());
+}
+#[test]
+fn work_budget_accounts_for_expensive_operations(){
+    use pycompiler::vm::{Limits,execute_with_limits};
+    let p=compile(&format!("print(\"{}\" == \"{}\");","x".repeat(1024),"x".repeat(1024))).unwrap();
+    assert!(execute_with_limits(&p,Limits{work:100,..Default::default()}).unwrap_err().message.contains("work budget"));
+    assert_eq!(execute_with_limits(&p,Limits::default()).unwrap().output,vec![Value::Bool(true)]);
+    let p=compile("print([1,2,3,4]);").unwrap();
+    assert!(execute_with_limits(&p,Limits{work:10,..Default::default()}).unwrap_err().message.contains("work budget"));
+}

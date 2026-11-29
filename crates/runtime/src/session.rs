@@ -8,7 +8,7 @@ use pyc_diagnostics::{Diagnostic,Span};
 pub enum Progress{Paused,Halted}
 #[derive(Debug,Clone,Copy,Default,PartialEq,Eq)]
 pub struct Metrics{
-    pub steps:u64,pub calls:u64,pub host_calls:usize,pub output_values:usize,
+    pub steps:u64,pub work:usize,pub calls:u64,pub host_calls:usize,pub output_values:usize,
     pub string_alloc_bytes:usize,pub array_alloc_elements:usize,
     pub output_string_bytes:usize,pub output_array_elements:usize,
     pub peak_slots:usize,pub peak_stack:usize,pub peak_call_depth:usize,
@@ -25,8 +25,8 @@ pub struct Session<'p,'h,S:?Sized,H:?Sized>{
 fn error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
 impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
     pub fn new(program:&'p Program,limits:Limits,sink:&'h mut S,host:&'h mut H)->Result<Self,Diagnostic>{
-        if program.slot_count()>limits.slots||program.max_stack()>limits.stack{return Err(error("runtime memory limits exceeded"));}
-        Ok(Self{program,sink,host,limits,state:State::Active,metrics:Metrics{peak_slots:program.slot_count(),..Metrics::default()},
+        if program.slot_count()>limits.slots||program.max_stack()>limits.stack||program.slot_count()>limits.work{return Err(error("runtime memory limits exceeded"));}
+        Ok(Self{program,sink,host,limits,state:State::Active,metrics:Metrics{peak_slots:program.slot_count(),work:program.slot_count(),..Metrics::default()},
             frames:Vec::new(),slots:vec![None;program.slot_count()],stack:Vec::with_capacity(program.max_stack()),
             body:0,pc:0,slot_base:0,stack_base:0})
     }
@@ -50,6 +50,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
         let loc=self.program.bodies()[self.body].code.get(self.pc).ok_or_else(||error("instruction pointer out of range"))?;
         let err=|s:&str|Diagnostic::new(loc.span,s);
         if self.metrics.steps>=self.limits.fuel{return Err(err("instruction budget exhausted"));}
+        self.metrics.work=charge(self.metrics.work,1,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
         self.metrics.steps+=1;self.pc+=1;
         use Instruction::*;
         match &loc.instruction{
@@ -67,6 +68,10 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
             Binary(op)=>{
                 let b=self.stack.pop().ok_or_else(||err("stack underflow"))?;
                 let a=self.stack.pop().ok_or_else(||err("stack underflow"))?;
+                if matches!((&a,&b),(Value::String(_),Value::String(_))){
+                    let bytes=a.string_bytes().checked_add(b.string_bytes()).ok_or_else(||err("string size overflow"))?;
+                    self.metrics.work=charge(self.metrics.work,bytes,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
+                }
                 if *op==pyc_bytecode::Op::Add&&matches!((&a,&b),(Value::String(_),Value::String(_))){
                     let n=a.string_bytes().checked_add(b.string_bytes()).ok_or_else(||err("string size overflow"))?;
                     self.metrics.string_alloc_bytes=charge(self.metrics.string_alloc_bytes,n,self.limits.string_alloc_bytes).ok_or_else(||err("string allocation budget exhausted"))?;
@@ -76,6 +81,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
             MakeArray(element,n)=>{
                 let start=self.stack.len().checked_sub(*n).filter(|i|*i>=self.stack_base).ok_or_else(||err("array stack underflow"))?;
                 self.metrics.array_alloc_elements=charge(self.metrics.array_alloc_elements,*n,self.limits.array_alloc_elements).ok_or_else(||err("array allocation budget exhausted"))?;
+                self.metrics.work=charge(self.metrics.work,*n,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 let array=pyc_bytecode::Array::new(*element,self.stack.split_off(start)).map_err(err)?;
                 self.stack.push(Value::Array(array));
             }
@@ -98,6 +104,8 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 let elements=if let Value::Array(a)=&value{a.values().len()}else{0};
                 let next_elements=charge(self.metrics.output_array_elements,elements,self.limits.output_array_elements).ok_or_else(||err("output array element limit exceeded"))?;
                 let next_bytes=charge(self.metrics.output_string_bytes,value.string_bytes(),self.limits.output_bytes).ok_or_else(||err("output byte limit exceeded"))?;
+                let cost=elements.checked_add(value.string_bytes()).ok_or_else(||err("output work overflow"))?;
+                self.metrics.work=charge(self.metrics.work,cost,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 self.sink.emit(value).map_err(|message|Diagnostic::new(loc.span,format!("host output: {message}")))?;
                 self.metrics.output_values+=1;self.metrics.output_array_elements=next_elements;self.metrics.output_string_bytes=next_bytes;
             }
@@ -105,10 +113,13 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 if self.metrics.host_calls>=self.limits.host_calls{return Err(err("host call limit exceeded"));}
                 let start=self.stack.len().checked_sub(sig.params.len()).filter(|i|*i>=self.stack_base).ok_or_else(||err("host argument stack underflow"))?;
                 if self.stack[start..].iter().zip(&sig.params).any(|(v,t)|v.ty()!=*t){return Err(err("host argument type mismatch"));}
+                self.metrics.work=charge(self.metrics.work,sig.params.len(),self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 self.metrics.host_calls+=1;
                 let value=self.host.call(sig,&self.stack[start..]).map_err(|message|Diagnostic::new(loc.span,format!("host call: {message}")))?;
                 if value.ty()!=sig.result{return Err(err("host return type mismatch"));}
                 let (bytes,elements)=host::cost(&value).map_err(err)?;
+                let cost=bytes.checked_add(elements).ok_or_else(||err("host work overflow"))?;
+                self.metrics.work=charge(self.metrics.work,cost,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 self.metrics.string_alloc_bytes=charge(self.metrics.string_alloc_bytes,bytes,self.limits.string_alloc_bytes).ok_or_else(||err("string allocation budget exhausted"))?;
                 self.metrics.array_alloc_elements=charge(self.metrics.array_alloc_elements,elements,self.limits.array_alloc_elements).ok_or_else(||err("array allocation budget exhausted"))?;
                 self.stack.truncate(start);self.stack.push(value);
@@ -120,6 +131,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 let next_total=charge(next_base,callee.slots,self.limits.slots).ok_or_else(||err("slot limit exceeded"))?;
                 let arg_base=self.stack.len().checked_sub(callee.params.len()).filter(|i|*i>=self.stack_base).ok_or_else(||err("argument stack underflow"))?;
                 if self.stack[arg_base..].iter().zip(&callee.params).any(|(v,t)|v.ty()!=*t){return Err(err("argument type mismatch"));}
+                self.metrics.work=charge(self.metrics.work,callee.slots,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 self.slots.resize(next_total,None);
                 for (i,value) in self.stack.drain(arg_base..).enumerate(){self.slots[next_base+i]=Some(value);}
                 self.frames.push(Frame{body:self.body,pc:self.pc,slot_base:self.slot_base,stack_base:self.stack_base});

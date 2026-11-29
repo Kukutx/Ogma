@@ -5,8 +5,8 @@ use pyc_bytecode::{Program, Value};
 #[derive(Debug, PartialEq)]
 pub struct Outcome { pub output: Vec<Value>, pub steps: u64 }
 #[derive(Debug, Clone, Copy)]
-pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize, pub string_alloc_bytes: usize, pub output_bytes: usize, pub array_alloc_elements:usize, pub output_array_elements:usize, pub host_calls:usize }
-impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128, string_alloc_bytes: 8*1024*1024, output_bytes: 8*1024*1024, array_alloc_elements:262_144, output_array_elements:262_144, host_calls:1024 } } }
+pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize, pub string_alloc_bytes: usize, pub output_bytes: usize, pub array_alloc_elements:usize, pub output_array_elements:usize, pub host_calls:usize, pub work:usize }
+impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128, string_alloc_bytes: 8*1024*1024, output_bytes: 8*1024*1024, array_alloc_elements:262_144, output_array_elements:262_144, host_calls:1024, work:64*1024*1024 } } }
 pub fn execute(program: &Program, fuel: u64) -> Result<Outcome, Diagnostic> {
     execute_with_limits(program, Limits { fuel, ..Limits::default() })
 }

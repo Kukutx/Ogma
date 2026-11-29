@@ -57,3 +57,5 @@ Declare `extern fn double(n: int) -> int;` and register the exact typed capabili
 The verifier and optimizer now share one basic-block CFG representation. The default optimization pipeline folds constants, simplifies known boolean branches and removes unreachable code; every pass is reverified. `cargo run --release -p pycompiler --example perf` runs a fixed workload and reports elapsed time, executed instructions and binary size. Timing is informational rather than a noisy CI pass/fail threshold.
 
 Workspace packages omit explicit release numbers and disable publishing. Binary compatibility identifiers remain internal.
+
+Parser construction bounds total expression-tree depth, not merely individual chains. Verification checks local slot types consistently across all reachable paths. The VM also meters work proportional to expensive operations (string processing, arrays, local slots and host results), independently of instruction fuel. These are logical resource limits, not wall-clock or process-level isolation.

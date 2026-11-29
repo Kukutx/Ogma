@@ -16,10 +16,14 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
     let blocks=graph.blocks();
     let mut states:Vec<Option<State>>=vec![None;blocks.len()];
     let mut queued=vec![false;blocks.len()];
+    if body.slots>MAX_STATE_CELLS/2{return Err(Diagnostic::new(code[0].span,"type analysis memory limit exceeded"));}
+    charge(work,body.slots,&code[0])?;
     let mut initial=State{locals:vec![None;body.slots],stack:Vec::new()};
-    for (slot,ty) in initial.locals.iter_mut().zip(&body.params){*slot=Some(*ty);}
+    // Static slot types are independent of definite initialization.
+    let mut slot_types=vec![None;body.slots];
+    for (i,ty) in body.params.iter().enumerate(){initial.locals[i]=Some(*ty);slot_types[i]=Some(*ty);}
     states[0]=Some(initial);
-    let mut cells=body.slots;
+    let mut cells=body.slots*2;
     let mut pending=vec![0usize];queued[0]=true;
     let mut max_stack=0;
     while let Some(id)=pending.pop(){
@@ -37,8 +41,8 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                 Load(i)=>state.stack.push(state.locals[*i].ok_or_else(||err("local not definitely initialized"))?),
                 Store(i)=>{
                     let ty=pop(&mut state)?;
-                    if state.locals[*i].is_some_and(|old|old!=ty){return Err(err("local type changed"));}
-                    state.locals[*i]=Some(ty);
+                    if slot_types[*i].is_some_and(|old|old!=ty){return Err(err("local type changed"));}
+                    slot_types[*i]=Some(ty);state.locals[*i]=Some(ty);
                 }
                 Promote=>{
                     if pop(&mut state)?!=Type::Int{return Err(err("invalid promotion type"));}

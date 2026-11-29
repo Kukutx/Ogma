@@ -38,7 +38,21 @@ impl std::fmt::Display for Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Neg, Not }
 #[derive(Debug, Clone)]
-pub struct Expr { pub kind: ExprKind, pub span: Span }
+pub struct Expr { pub kind: ExprKind, pub span: Span, height:u16 }
+impl Expr{
+    /// Constructs a bounded tree; direct AST mutation by trusted callers must
+    /// preserve the height invariant.
+    pub fn new(kind:ExprKind,span:Span)->Result<Self,Diagnostic>{
+        let child=match &kind{
+            ExprKind::Literal(_)|ExprKind::Name(_)=>0,
+            ExprKind::Unary(_,e)|ExprKind::Length(e)=>e.height,
+            ExprKind::Binary(_,a,b)|ExprKind::Index(a,b)=>a.height.max(b.height),
+            ExprKind::Call(_,args)|ExprKind::Array(args)=>args.iter().map(|e|e.height).max().unwrap_or(0),
+        };
+        let height=child.checked_add(1).filter(|n|*n<=128).ok_or_else(||Diagnostic::new(span,"expression tree depth limit exceeded"))?;
+        Ok(Self{kind,span,height})
+    }
+}
 #[derive(Debug, Clone)]
 pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Array(Vec<Expr>), Index(Box<Expr>,Box<Expr>), Length(Box<Expr>), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
 #[derive(Debug, Clone)]
@@ -164,11 +178,11 @@ impl Parser {
                     if !self.eat(&Kind::Comma){break;}
                 }
                 let end=self.expect(&Kind::RBracket)?.span.end;
-                return self.binary_tail(Expr{kind:ExprKind::Array(values),span:Span{start:tok.span.start,end}},min);
+                return self.binary_tail(Expr::new(ExprKind::Array(values),Span{start:tok.span.start,end})?,min);
             }
             Kind::Len => {
                 self.expect(&Kind::LParen)?;let inner=self.expr(0)?;let end=self.expect(&Kind::RParen)?.span.end;
-                return self.binary_tail(Expr{kind:ExprKind::Length(Box::new(inner)),span:Span{start:tok.span.start,end}},min);
+                return self.binary_tail(Expr::new(ExprKind::Length(Box::new(inner)),Span{start:tok.span.start,end})?,min);
             }
             Kind::Ident(mut v) => {
                 let qualified=self.eat(&Kind::Dot);
@@ -183,7 +197,7 @@ impl Parser {
                         }
                     }
                     let end = self.expect(&Kind::RParen)?.span.end;
-                    return self.binary_tail(Expr { kind: ExprKind::Call(v, args), span: Span { start: tok.span.start, end } }, min);
+                    return self.binary_tail(Expr::new(ExprKind::Call(v,args),Span{start:tok.span.start,end})?, min);
                 }
                 if qualified { return Err(Diagnostic::new(tok.span,"qualified names must be called")); }
                 ExprKind::Name(v)
@@ -191,7 +205,7 @@ impl Parser {
             Kind::Minus | Kind::Bang => {
                 let op = if tok.kind == Kind::Minus { Op::Neg } else { Op::Not };
                 let e = self.expr(7)?; let span = Span { start: tok.span.start, end: e.span.end };
-                let lhs = Expr { kind: ExprKind::Unary(op, Box::new(e)), span };
+                let lhs = Expr::new(ExprKind::Unary(op,Box::new(e)),span)?;
                 return self.binary_tail(lhs, min);
             }
             Kind::LParen => {
@@ -201,7 +215,7 @@ impl Parser {
             }
             _ => return Err(Diagnostic::new(tok.span, "expected expression")),
         };
-        let lhs = Expr { kind, span: tok.span };
+        let lhs = Expr::new(kind,tok.span)?;
         self.binary_tail(lhs, min)
     }
     fn binary_tail(&mut self, mut lhs: Expr, min: u8) -> Result<Expr, Diagnostic> {
@@ -210,7 +224,7 @@ impl Parser {
             if self.eat(&Kind::LBracket){
                 count+=1;if count>128{return Err(Diagnostic::new(lhs.span,"expression chain too long"));}
                 let index=self.expr(0)?;let end=self.expect(&Kind::RBracket)?.span.end;let start=lhs.span.start;
-                lhs=Expr{kind:ExprKind::Index(Box::new(lhs),Box::new(index)),span:Span{start,end}};continue;
+                lhs=Expr::new(ExprKind::Index(Box::new(lhs),Box::new(index)),Span{start,end})?;continue;
             }
             let Some((op,precedence))=binary(&self.current().kind)else{break;};
             if precedence < min { break; }
@@ -219,7 +233,7 @@ impl Parser {
             self.next();
             let rhs = self.expr(precedence + 1)?;
             let span = Span { start: lhs.span.start, end: rhs.span.end };
-            lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), span };
+            lhs = Expr::new(ExprKind::Binary(op,Box::new(lhs),Box::new(rhs)),span)?;
         }
         Ok(lhs)
     }
