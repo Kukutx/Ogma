@@ -3,7 +3,7 @@ pub mod eval;
 pub mod types;
 pub mod cfg;
 mod verify;
-use ogma_diagnostics::{Diagnostic, Span};
+use ogma_diagnostics::{Diagnostic, Span, source_map::SourceMap};
 pub use ogma_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS};
 #[derive(Debug, Clone)]
 pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), Index, Length, HostCall(std::sync::Arc<HostSignature>) }
@@ -21,7 +21,7 @@ pub struct Located { pub instruction: Instruction, pub span: Span }
 #[derive(Debug, Clone)]
 pub struct Body { pub name: String, pub params: Vec<Type>, pub result: Option<Type>, pub code: Vec<Located>, pub slots: usize }
 #[derive(Debug, Clone)]
-pub struct Program { bodies: Vec<Body>, max_stack: usize }
+pub struct Program { bodies: Vec<Body>, max_stack: usize, source_map:Option<SourceMap> }
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyLimits { pub instructions: usize, pub slots: usize, pub stack: usize }
 impl Default for VerifyLimits {
@@ -66,7 +66,7 @@ impl Program {
         for body in &bodies{
             max_stack=max_stack.max(Self::verify_body(body,&bodies,limits,&mut work)?);
         }
-        Ok(Self { bodies, max_stack })
+        Ok(Self { bodies, max_stack, source_map:None })
     }
     fn verify_body(body: &Body, bodies: &[Body], limits: VerifyLimits, work:&mut usize) -> Result<usize, Diagnostic> {
         let code = &body.code;
@@ -89,6 +89,16 @@ impl Program {
             }
         }
         verify::verify(body,bodies,limits,work)
+    }
+    pub fn source_map(&self)->Option<&SourceMap>{self.source_map.as_ref()}
+    /// Source metadata is optional but must cover every instruction span.
+    pub fn with_source_map(mut self,map:SourceMap)->Result<Self,Diagnostic>{
+        for body in &self.bodies{
+            for loc in &body.code{
+                if map.locate(loc.span).is_none(){return Err(Diagnostic::new(loc.span,"instruction span outside source map"));}
+            }
+        }
+        self.source_map=Some(map);Ok(self)
     }
     pub fn instructions(&self) -> &[Located] { &self.bodies[0].code }
     pub fn slot_count(&self) -> usize { self.bodies[0].slots }

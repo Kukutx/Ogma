@@ -27,18 +27,21 @@ fn entry()->Result<(),Box<dyn std::error::Error>>{
     if command=="exec"{
         let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);
         let program=codec::decode(&read(path,codec::MAX_MODULE_BYTES)?,VerifyLimits::default())?;
-        for value in ogma::vm::execute(&program,fuel)?.output{println!("{value}");}
+        for value in ogma::vm::execute(&program,fuel).map_err(|e|match program.source_map(){Some(map)=>map.annotate(e),None=>e})?.output{println!("{value}");}
         return Ok(());
     }
     if !matches!(command,"check"|"emit"|"run"|"build"|"build-opt"){return Err("unknown command".into());}
     let bytes=read(path,ogma::MAX_SOURCE_BYTES)?;
     let source=std::str::from_utf8(&bytes)?;
     let (program,sources)=if path=="-"{
-        (ogma::compile(source)?,None)
+        let p=ogma::compile_named("<stdin>",source)?;
+        let map=p.source_map().cloned();(p,map)
     }else{
         let absolute=std::path::Path::new(path).canonicalize()?;
         let root=absolute.parent().ok_or("missing source directory")?.to_owned();
-        let (program,map)=ogma::modules::compile_with_sources(path,source,&mut DirectoryResolver{root},Default::default())?;
+        // Store a portable logical filename, not the machine-specific absolute path.
+        let name=std::path::Path::new(path).file_name().and_then(|n|n.to_str()).ok_or("invalid source filename")?;
+        let (program,map)=ogma::modules::compile_with_sources(name,source,&mut DirectoryResolver{root},Default::default())?;
         (program,Some(map))
     };
     let annotate=|e:ogma::Diagnostic|match &sources{Some(map)=>map.annotate(e),None=>e};

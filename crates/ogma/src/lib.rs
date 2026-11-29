@@ -9,6 +9,12 @@ pub fn compile(source: &str) -> Result<bytecode::Program, Diagnostic> {
     if source.len() > MAX_SOURCE_BYTES { return Err(Diagnostic::new(Span { start: 0, end: 0 }, "source size limit exceeded")); }
     compiler::compile(&parser::parse(lexer::lex(source)?)?)
 }
+/// Named single-source compilation retains a portable source map.
+pub fn compile_named(name:&str,source:&str)->Result<bytecode::Program,Diagnostic>{
+    if source.len()>MAX_SOURCE_BYTES{return Err(Diagnostic::new(Span{start:0,end:0},"source size limit exceeded"));}
+    let mut map=source_map::SourceMap::default();map.add(name,source)?;
+    compile(source).map_err(|e|map.annotate(e))?.with_source_map(map)
+}
 pub fn run(source: &str, fuel: u64) -> Result<vm::Outcome, Diagnostic> {
     vm::execute(&compile(source)?, fuel)
 }

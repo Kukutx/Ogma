@@ -1,0 +1,132 @@
+//! Bounded, deterministic source metadata shared by compiler, VM and codec.
+//! Line/column offsets are bytes, not Unicode character or terminal widths.
+use crate::{Diagnostic,Span};
+use std::sync::Arc;
+pub const MAX_MAP_BYTES:usize=24*1024*1024;
+const MAX_FILES:usize=4097;
+const MAX_NAME:usize=4096;
+fn error(s:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},s)}
+#[derive(Debug,Clone)]
+struct File{name:String,start:usize,end:usize,lines:Vec<u32>}
+#[derive(Debug,Clone,Default)]
+pub struct SourceMap{files:Arc<Vec<File>>,next:usize,bytes:usize}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Location<'a>{
+    pub source:&'a str,
+    pub span:Span,
+    pub line:usize,
+    pub byte_column:usize,
+}
+impl SourceMap{
+    fn geometry(&self,name:&str,len:usize,count:usize)->Result<(usize,usize,usize),Diagnostic>{
+        if self.files.len()>=MAX_FILES||name.is_empty()||name.len()>MAX_NAME||name.chars().any(char::is_control){
+            return Err(error("invalid source map file metadata"));
+        }
+        let end=self.next.checked_add(len).filter(|n|*n<=u32::MAX as usize).ok_or_else(||error("source map offset limit exceeded"))?;
+        let next=end.checked_add(1).ok_or_else(||error("source map offset limit exceeded"))?;
+        let bytes=count.checked_mul(4).and_then(|n|n.checked_add(12+name.len()))
+            .and_then(|n|n.checked_add(self.bytes)).filter(|n|*n<=MAX_MAP_BYTES-4)
+            .ok_or_else(||error("source map size limit exceeded"))?;
+        if count==0||count-1>len{return Err(error("invalid source map line count"));}
+        Ok((end,next,bytes))
+    }
+    fn append(&mut self,name:&str,len:usize,lines:Vec<u32>)->Result<usize,Diagnostic>{
+        let (end,next,bytes)=self.geometry(name,len,lines.len())?;
+        if lines.first()!=Some(&0)||lines.last().is_none_or(|n|*n as usize>len)||
+            lines.windows(2).any(|p|p[0]>=p[1]){return Err(error("invalid source map line offsets"));}
+        let start=self.next;
+        Arc::make_mut(&mut self.files).push(File{name:name.into(),start,end,lines});
+        self.next=next;self.bytes=bytes;Ok(start)
+    }
+    pub fn add(&mut self,name:&str,source:&str)->Result<usize,Diagnostic>{
+        let count=source.bytes().filter(|b|*b==b'\n').count().checked_add(1).ok_or_else(||error("source map line count overflow"))?;
+        self.geometry(name,source.len(),count)?;
+        let mut lines=Vec::with_capacity(count);lines.push(0);
+        lines.extend(source.bytes().enumerate().filter_map(|(i,b)|(b==b'\n').then_some((i+1) as u32)));
+        self.append(name,source.len(),lines)
+    }
+    /// EOF belongs to its own file. Cross-file spans are invalid.
+    pub fn locate(&self,span:Span)->Option<Location<'_>>{
+        if span.start>span.end{return None;}
+        let index=self.files.partition_point(|f|f.start<=span.start).checked_sub(1)?;
+        let file=&self.files[index];
+        if span.end>file.end{return None;}
+        let local=Span{start:span.start-file.start,end:span.end-file.start};
+        let line=file.lines.partition_point(|offset|(*offset as usize)<=local.start);
+        Some(Location{source:&file.name,span:local,line,byte_column:local.start-file.lines[line-1] as usize+1})
+    }
+    pub fn annotate(&self,diagnostic:Diagnostic)->Diagnostic{
+        match self.locate(diagnostic.span){
+            Some(loc)=>Diagnostic::new(diagnostic.span,format!("{}:{}:{}: {}",loc.source,loc.line,loc.byte_column,diagnostic.message)),
+            None=>diagnostic,
+        }
+    }
+    /// Little-endian file count, then name length/name, source length,
+    /// line count and strictly increasing u32 line starts for each file.
+    pub fn encode(&self)->Result<Vec<u8>,Diagnostic>{
+        if self.files.is_empty(){return Err(error("empty source map"));}
+        let mut out=Vec::with_capacity(4+self.bytes);
+        let put=|out:&mut Vec<u8>,n:usize|out.extend_from_slice(&(n as u32).to_le_bytes());
+        put(&mut out,self.files.len());
+        for f in self.files.iter(){
+            put(&mut out,f.name.len());out.extend_from_slice(f.name.as_bytes());
+            put(&mut out,f.end-f.start);put(&mut out,f.lines.len());
+            for line in &f.lines{out.extend_from_slice(&line.to_le_bytes());}
+        }
+        Ok(out)
+    }
+    pub fn decode(mut bytes:&[u8])->Result<Self,Diagnostic>{
+        if bytes.len()>MAX_MAP_BYTES{return Err(error("source map size limit exceeded"));}
+        fn take<'a>(bytes:&mut &'a[u8],n:usize)->Result<&'a[u8],Diagnostic>{
+            if n>bytes.len(){return Err(error("truncated source map"));}
+            let (head,tail)=bytes.split_at(n);*bytes=tail;Ok(head)
+        }
+        fn word(bytes:&mut &[u8])->Result<usize,Diagnostic>{
+            Ok(u32::from_le_bytes(take(bytes,4)?.try_into().unwrap()) as usize)
+        }
+        let count=word(&mut bytes)?;
+        if !(1..=MAX_FILES).contains(&count){return Err(error("invalid source map file count"));}
+        let mut map=Self::default();
+        for _ in 0..count{
+            let n=word(&mut bytes)?;
+            if n==0||n>MAX_NAME{return Err(error("invalid source map name length"));}
+            let name=std::str::from_utf8(take(&mut bytes,n)?).map_err(|_|error("invalid source map UTF-8"))?;
+            let len=word(&mut bytes)?;let count=word(&mut bytes)?;
+            map.geometry(name,len,count)?;
+            let raw=take(&mut bytes,count.checked_mul(4).ok_or_else(||error("source map line count overflow"))?)?;
+            let lines=raw.chunks_exact(4).map(|p|u32::from_le_bytes(p.try_into().unwrap())).collect();
+            map.append(name,len,lines)?;
+        }
+        if !bytes.is_empty(){return Err(error("trailing source map bytes"));}
+        Ok(map)
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn eof_empty_sources_and_utf8_columns(){
+        let mut map=SourceMap::default();
+        assert_eq!(map.add("main","é\n"),Ok(0));
+        assert_eq!(map.add("empty",""),Ok(4));
+        assert_eq!(map.add("lib","abc"),Ok(5));
+        assert_eq!(map.locate(Span{start:3,end:3}),Some(Location{source:"main",span:Span{start:3,end:3},line:2,byte_column:1}));
+        assert_eq!(map.locate(Span{start:4,end:4}).unwrap().source,"empty");
+        assert_eq!(map.locate(Span{start:2,end:2}).unwrap().byte_column,3);
+        assert!(map.locate(Span{start:3,end:5}).is_none());
+        assert!(map.locate(Span{start:9,end:9}).is_none());
+        let bytes=map.encode().unwrap();
+        let decoded=SourceMap::decode(&bytes).unwrap();
+        assert_eq!(decoded.encode().unwrap(),bytes);
+        for n in 0..bytes.len(){assert!(SourceMap::decode(&bytes[..n]).is_err());}
+        let mut extra=bytes.clone();extra.push(0);assert!(SourceMap::decode(&extra).is_err());
+    }
+    #[test]fn invalid_line_tables_are_rejected(){
+        let mut m=SourceMap::default();m.add("a","x\ny").unwrap();
+        let bytes=m.encode().unwrap();
+        let mut bad=bytes.clone();let n=bad.len();bad[n-4..].copy_from_slice(&0u32.to_le_bytes());
+        assert!(SourceMap::decode(&bad).is_err());
+        let mut bad=bytes;bad[n-4..].copy_from_slice(&4u32.to_le_bytes());
+        assert!(SourceMap::decode(&bad).is_err());
+        assert!(m.add("bad\nname","").is_err());
+    }
+}

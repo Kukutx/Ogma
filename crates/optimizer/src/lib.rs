@@ -5,14 +5,18 @@ pub trait Pass {
     fn name(&self)->&str;
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>;
 }
+fn verify_like(bodies:Vec<Body>,limits:VerifyLimits,original:&Program)->Result<Program,Diagnostic>{
+    let verified=Program::module(bodies,limits)?;
+    match original.source_map(){Some(map)=>verified.with_source_map(map.clone()),None=>Ok(verified)}
+}
 pub fn optimize(program:&Program,passes:&[&dyn Pass],limits:VerifyLimits)->Result<Program,Diagnostic>{
     // The Pass trait permits custom implementations using different limits.
     // Reverify each result before exposing it to the next pass.
-    if passes.is_empty(){return Program::module(program.bodies().to_vec(),limits);}
+    if passes.is_empty(){return verify_like(program.bodies().to_vec(),limits,program);}
     let mut current=program.clone();
     for pass in passes{
         let transformed=pass.transform(&current,limits)?;
-        current=Program::module(transformed.bodies().to_vec(),limits)?;
+        current=verify_like(transformed.bodies().to_vec(),limits,if current.source_map().is_some(){&current}else{&transformed})?;
     }
     Ok(current)
 }
@@ -22,7 +26,7 @@ impl Pass for ConstantFold{
     fn name(&self)->&str{"constant-fold"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
         let bodies=program.bodies().iter().map(fold_body).collect::<Result<Vec<_>,_>>()?;
-        Program::module(bodies,limits)
+        verify_like(bodies,limits,program)
     }
 }
 fn fold_body(body:&Body)->Result<Body,Diagnostic>{
@@ -64,7 +68,7 @@ impl Pass for ControlFlowSimplify{
     fn name(&self)->&str{"control-flow-simplify"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
         let bodies=program.bodies().iter().map(simplify).collect::<Result<Vec<_>,_>>()?;
-        Program::module(bodies,limits)
+        verify_like(bodies,limits,program)
     }
 }
 fn simplify(body:&Body)->Result<Body,Diagnostic>{

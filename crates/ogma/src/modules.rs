@@ -74,7 +74,7 @@ pub fn compile<R:ModuleResolver+?Sized>(entry:&str,resolver:&mut R,limits:Limits
 pub fn compile_with_sources<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&mut R,limits:Limits)->Result<(bytecode::Program,SourceMap),Diagnostic>{
     let mut map=SourceMap::default();
     match compile_inner(entry_name,entry,resolver,limits,&mut map){
-        Ok(program)=>Ok((program,map)),
+        Ok(program)=>program.with_source_map(map.clone()).map(|p|(p,map)),
         Err(e)=>Err(map.annotate(e)),
     }
 }
@@ -177,6 +177,16 @@ mod tests{
         let p2=crate::optimizer::optimize_default(&p,bytecode::VerifyLimits::default()).unwrap();
         let e=vm::execute(&p2,1000).unwrap_err();
         assert_eq!(map.locate(e.span).unwrap().source,"lib");
+        let bytes=bytecode::codec::encode(&p2).unwrap();
+        assert_eq!(bytes[5],5);
+        let restored=bytecode::codec::decode(&bytes,bytecode::VerifyLimits::default()).unwrap();
+        assert_eq!(bytecode::codec::encode(&restored).unwrap(),bytes);
+        let e=vm::execute(&restored,1000).unwrap_err();
+        assert!(restored.source_map().unwrap().annotate(e).message.contains("lib:2:17:"));
+        for n in 0..bytes.len(){assert!(bytecode::codec::decode(&bytes[..n],bytecode::VerifyLimits::default()).is_err());}
+        let old=bytecode::codec::encode(&crate::compile("print(1)").unwrap()).unwrap();
+        assert_eq!(old[5],4);
+        assert!(bytecode::codec::decode(&old,bytecode::VerifyLimits::default()).unwrap().source_map().is_none());
     }
     #[test]fn cached_imports_still_count_toward_longest_path(){
         let mut r=resolver(&[("a","import c;"),("b","import a;"),("c","fn f() -> int = 1")]);

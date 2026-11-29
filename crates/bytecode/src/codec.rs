@@ -2,6 +2,7 @@
 use super::{Body, Instruction, Located, Op, Program, Type, Value, VerifyLimits, Diagnostic, Span, Backend};
 pub const MAX_MODULE_BYTES:usize=32*1024*1024;
 const MAGIC:&[u8;8]=b"OGMBC\x04\x00\x00";
+const MAPPED_MAGIC:&[u8;8]=b"OGMBC\x05\x00\x00";
 const MAX_NAME:usize=4096;
 fn err(message:&str)->Diagnostic {Diagnostic::new(Span{start:0,end:0},message)}
 fn u32_value(v:usize)->Result<u32,Diagnostic>{u32::try_from(v).map_err(|_|err("module field exceeds u32"))}
@@ -39,7 +40,8 @@ fn decode_instruction(tag:u8,v:u64)->Result<Instruction,Diagnostic>{
     })
 }
 pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
-    let mut size=12usize;
+    let map=program.source_map().map(|m|m.encode()).transpose()?;
+    let mut size=12usize.checked_add(map.as_ref().map_or(0,Vec::len)).ok_or_else(||err("module size overflow"))?;
     for body in program.bodies(){
         if body.name.len()>MAX_NAME || body.params.len()>128{return Err(err("module metadata exceeds limit"));}
         size=size.checked_add(17).and_then(|n|n.checked_add(body.name.len())).and_then(|n|n.checked_add(body.params.len())).and_then(|n|n.checked_add(body.code.len().checked_mul(17)?)).ok_or_else(||err("module size overflow"))?;
@@ -50,7 +52,7 @@ pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
         if size>MAX_MODULE_BYTES{return Err(err("module size limit exceeded"));}
     }
     let mut out=Vec::with_capacity(size);
-    out.extend_from_slice(MAGIC);put(&mut out,program.bodies().len())?;
+    out.extend_from_slice(if map.is_some(){MAPPED_MAGIC}else{MAGIC});put(&mut out,program.bodies().len())?;
     for body in program.bodies(){
         put(&mut out,body.name.len())?;out.extend_from_slice(body.name.as_bytes());
         put(&mut out,body.params.len())?;out.extend(body.params.iter().copied().map(type_code));
@@ -63,6 +65,7 @@ pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
             if let Instruction::HostCall(sig)=&loc.instruction{out.extend_from_slice(sig.name.as_bytes());out.extend(sig.params.iter().copied().map(type_code));out.push(type_code(sig.result));}
         }
     }
+    if let Some(map)=map{out.extend_from_slice(&map);}
     Ok(out)
 }
 struct Reader<'a>{bytes:&'a[u8],pos:usize}
@@ -78,7 +81,9 @@ impl<'a> Reader<'a>{
 pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
     if bytes.len()>MAX_MODULE_BYTES{return Err(err("module size limit exceeded"));}
     let mut r=Reader{bytes,pos:0};
-    if r.take(8)?!=MAGIC{return Err(err("invalid module magic or version"));}
+    let magic=r.take(8)?;
+    let mapped=magic==MAPPED_MAGIC;
+    if !mapped&&magic!=MAGIC{return Err(err("invalid module magic or version"));}
     let count=r.u32()?;
     if !(1..=4096).contains(&count){return Err(err("invalid body count"));}
     let mut bodies=Vec::with_capacity(count);
@@ -121,8 +126,13 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
         }
         bodies.push(Body{name,params,result,code,slots});
     }
-    if r.pos!=bytes.len(){return Err(err("trailing module bytes"));}
-    Program::module(bodies,limits)
+    if mapped{
+        let map=ogma_diagnostics::source_map::SourceMap::decode(&bytes[r.pos..])?;
+        Program::module(bodies,limits)?.with_source_map(map)
+    }else{
+        if r.pos!=bytes.len(){return Err(err("trailing module bytes"));}
+        Program::module(bodies,limits)
+    }
 }
 pub struct BinaryBackend;
 impl Backend for BinaryBackend{
