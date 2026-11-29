@@ -32,3 +32,10 @@ The surface language uses immutable bindings by default, explicit `mut`, postfix
 Expression conditionals lower to the same typed branch/join bytecode as short-circuit boolean expressions. Function tail expressions and expression bodies lower to ordinary checked returns. Branches require identical static types rather than hidden numeric promotion. Only the chosen branch executes; the verifier still validates both reachable control-flow paths. No additional bytecode encoding or native ABI is needed.
 
 Match expressions are lowered to an internal local slot, typed equality branches and a verified join, with static exhaustiveness and duplicate-pattern checks before code generation. The final exhaustive arm needs no condition. The shared numeric evaluator compares mixed integer/float operands without rounding the integer first; the optimizer inherits the same semantics. No new bytecode opcodes are required.
+
+
+Custom optimization passes cannot pass an intermediate program that violates the requested verification limits to a later pass. A transform may reduce a larger verified input to fit a smaller limit; its output is always reverified before continuing.
+
+The VM meters actual operand stack growth across all active frames. Static per-body maxima remain verification facts, but unused functions and unexecuted branches do not alone consume runtime stack budget. Host and ordinary calls reserve capacity for their single returned value before entering potentially effectful code. A host callback can still fail or exceed its return-data budgets after producing external effects; the runtime does not provide transactional rollback.
+
+Module depth is measured along the longest import path, including previously cached dependencies; caching avoids repeated loading but cannot relax the configured depth limit.
