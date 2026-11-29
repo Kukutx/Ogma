@@ -29,7 +29,7 @@ pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
         let StmtKind::Function(name,params,result,body)=&s.kind else { unreachable!() };
         let mut f=Compiler::new(&signatures,Some(*result));
         for (name,ty) in params {
-            if f.scopes[0].insert(name.clone(),(f.slots,*ty)).is_some() {return Err(Diagnostic::new(s.span,"duplicate parameter"));}
+            if f.scopes[0].insert(name.clone(),(f.slots,*ty,false)).is_some() {return Err(Diagnostic::new(s.span,"duplicate parameter"));}
             f.slots+=1;
         }
         f.stmt(body)?;
@@ -38,10 +38,12 @@ pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
     }
     Program::module(bodies,VerifyLimits::default())
 }
-struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type)>>, slots:usize, signatures:&'a HashMap<String,Signature>, result:Option<Type> }
+struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type,bool)>>, slots:usize, signatures:&'a HashMap<String,Signature>, result:Option<Type>, loops:Vec<LoopEdges> }
+#[derive(Default)]
+struct LoopEdges{breaks:Vec<usize>,continues:Vec<usize>}
 impl<'a> Compiler<'a> {
     fn new(signatures:&'a HashMap<String,Signature>, result:Option<Type>)->Self {
-        Self {code:vec![],scopes:vec![HashMap::new()],slots:0,signatures,result}
+        Self {code:vec![],scopes:vec![HashMap::new()],slots:0,signatures,result,loops:Vec::new()}
     }
     fn emit(&mut self, instruction: Instruction, span: Span) -> usize {
         let i = self.code.len(); self.code.push(Located { instruction, span }); i
@@ -54,7 +56,14 @@ impl<'a> Compiler<'a> {
             _ => unreachable!("internal compiler jump patch"),
         };
     }
-    fn lookup(&self, name: &str, span: Span) -> Result<(usize, Type), Diagnostic> {
+    fn patch_to(&mut self,i:usize,target:usize){self.code[i].instruction=Instruction::Jump(target);}
+    fn close_loop(&mut self,continue_target:usize){
+        let edges=self.loops.pop().expect("compiler loop stack");
+        let end=self.code.len();
+        for i in edges.breaks{self.patch_to(i,end);}
+        for i in edges.continues{self.patch_to(i,continue_target);}
+    }
+    fn lookup(&self, name: &str, span: Span) -> Result<(usize, Type,bool), Diagnostic> {
         self.scopes.iter().rev().find_map(|s| s.get(name).copied()).ok_or_else(|| Diagnostic::new(span, format!("undefined variable {name}")))
     }
     fn coerce(&mut self, from: Type, to: Type, span: Span) -> Result<(), Diagnostic> {
@@ -71,7 +80,7 @@ impl<'a> Compiler<'a> {
                 let target=self.result.ok_or_else(||Diagnostic::new(s.span,"return outside function"))?;
                 let actual=self.expr(e)?; self.coerce(actual,target,e.span)?; self.emit(Return,s.span);
             }
-            StmtKind::Declare(ty, name, init) => {
+            StmtKind::Declare(mutable,ty, name, init) => {
                 if self.scopes.last().unwrap().contains_key(name) { return Err(Diagnostic::new(s.span, format!("duplicate variable {name}"))); }
                 let actual = if let Some(e) = init { self.expr(e)? } else {
                     let ty = ty.ok_or_else(|| Diagnostic::new(s.span, "let requires an initializer"))?;
@@ -85,11 +94,12 @@ impl<'a> Compiler<'a> {
                 let target = ty.unwrap_or(actual);
                 self.coerce(actual, target, s.span)?;
                 let slot = self.slots; self.slots += 1;
-                self.scopes.last_mut().unwrap().insert(name.clone(), (slot, target));
+                self.scopes.last_mut().unwrap().insert(name.clone(), (slot, target,*mutable));
                 self.emit(Store(slot), s.span);
             }
             StmtKind::Assign(name, e) => {
-                let (slot, ty) = self.lookup(name, s.span)?;
+                let (slot, ty,mutable) = self.lookup(name, s.span)?;
+                if !mutable{return Err(Diagnostic::new(s.span,"cannot assign to immutable binding"));}
                 let from = self.expr(e)?; self.coerce(from, ty, e.span)?; self.emit(Store(slot), s.span);
             }
             StmtKind::Print(e) => { self.expr(e)?; self.emit(Print, s.span); }
@@ -109,8 +119,32 @@ impl<'a> Compiler<'a> {
             }
             StmtKind::While(cond, body) => {
                 let start = self.code.len(); self.condition(cond)?;
-                let end = self.emit(JumpFalse(0), cond.span); self.stmt(body)?;
-                self.emit(Jump(start), s.span); self.patch(end);
+                let end = self.emit(JumpFalse(0), cond.span); self.loops.push(LoopEdges::default()); self.stmt(body)?;
+                self.emit(Jump(start), s.span); self.patch(end); self.close_loop(start);
+            }
+            StmtKind::Loop(body)=>{
+                let start=self.code.len();self.loops.push(LoopEdges::default());self.stmt(body)?;
+                self.emit(Jump(start),s.span);self.close_loop(start);
+            }
+            StmtKind::Break|StmtKind::Continue=>{
+                if self.loops.is_empty(){return Err(Diagnostic::new(s.span,"loop control outside loop"));}
+                let edge=self.emit(Jump(0),s.span);
+                let current=self.loops.last_mut().unwrap();
+                if matches!(s.kind,StmtKind::Break){current.breaks.push(edge);}else{current.continues.push(edge);}
+            }
+            StmtKind::For(name,low,high,body)=>{
+                if self.expr(low)?!=Type::Int{return Err(Diagnostic::new(low.span,"range start must be int"));}
+                let index=self.slots;self.slots+=1;self.emit(Store(index),low.span);
+                if self.expr(high)?!=Type::Int{return Err(Diagnostic::new(high.span,"range end must be int"));}
+                let limit=self.slots;self.slots+=1;self.emit(Store(limit),high.span);
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(name.clone(),(index,Type::Int,false));
+                let start=self.code.len();self.emit(Load(index),s.span);self.emit(Load(limit),s.span);self.emit(Binary(Op::Lt),s.span);
+                let end=self.emit(JumpFalse(0),s.span);
+                self.loops.push(LoopEdges::default());self.stmt(body)?;
+                let increment=self.code.len();
+                self.emit(Load(index),s.span);self.emit(Push(Value::Int(1)),s.span);self.emit(Binary(Op::Add),s.span);self.emit(Store(index),s.span);
+                self.emit(Jump(start),s.span);self.patch(end);self.close_loop(increment);self.scopes.pop();
             }
         }
         Ok(())
@@ -122,7 +156,7 @@ impl<'a> Compiler<'a> {
         use Instruction::*;
         let ty = match &e.kind {
             ExprKind::Literal(v) => { self.emit(Push(v.clone()), e.span); v.ty() }
-            ExprKind::Name(name) => { let (slot, ty) = self.lookup(name, e.span)?; self.emit(Load(slot), e.span); ty }
+            ExprKind::Name(name) => { let (slot, ty,_) = self.lookup(name, e.span)?; self.emit(Load(slot), e.span); ty }
             ExprKind::Array(values)=>{
                 let mut element=None;
                 for item in values{

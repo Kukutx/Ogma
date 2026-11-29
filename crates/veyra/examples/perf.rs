@@ -2,7 +2,7 @@
 use std::{hint::black_box,time::Instant};
 use veyra::{compile,compile_optimized,vm,parser::Value};
 fn main(){
-    let source="fn step(n: int) -> int {if false {return 1/0;} return n+(2*3-5);} let i=0;while i<10000 {i=step(i);} print(i);";
+    let source="fn step(n: int) -> int {if false {return 1/0;} return n+(2*3-5);} let mut i=0;while i<10000 {i=step(i);} print(i);";
     for (name,p) in [("plain",compile(source).unwrap()),("optimized",compile_optimized(source).unwrap())]{
         let start=Instant::now();let mut steps=0;
         for _ in 0..20{

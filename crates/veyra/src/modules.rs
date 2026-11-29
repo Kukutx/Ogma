@@ -105,11 +105,14 @@ impl Namespace<'_>{
     }
     fn stmt(&self,s:&mut Stmt)->Result<(),Diagnostic>{
         match &mut s.kind{
-            StmtKind::Declare(_,_,Some(e))|StmtKind::Assign(_,e)|StmtKind::Print(e)|StmtKind::Expr(e)|StmtKind::Return(e)=>self.expr(e)?,
-            StmtKind::Declare(_,_,None)=>{},
+            StmtKind::Declare(_,_,_,Some(e))|StmtKind::Assign(_,e)|StmtKind::Print(e)|StmtKind::Expr(e)|StmtKind::Return(e)=>self.expr(e)?,
+            StmtKind::Declare(_,_,_,None)=>{},
             StmtKind::Block(stmts)=>{for s in stmts{self.stmt(s)?;}},
             StmtKind::If(e,yes,no)=>{self.expr(e)?;self.stmt(yes)?;if let Some(no)=no{self.stmt(no)?;}},
             StmtKind::While(e,body)=>{self.expr(e)?;self.stmt(body)?;},
+            StmtKind::For(_,a,b,body)=>{self.expr(a)?;self.expr(b)?;self.stmt(body)?;},
+            StmtKind::Loop(body)=>self.stmt(body)?,
+            StmtKind::Break|StmtKind::Continue=>{},
             StmtKind::Import(_)|StmtKind::Function(..)|StmtKind::External(..)=>return Err(error(s.span,self.name,"declaration must be at module scope")),
         }
         Ok(())

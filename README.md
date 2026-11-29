@@ -1,5 +1,5 @@
 # VeyraLang
-A Rust-first embeddable language infrastructure, not a Python implementation. The historical Go implementation is preserved in the master branch and Git history, not in this source tree.
+A Rust-first embeddable language infrastructure, with a statically typed, expression-oriented language design.
 
 ## Build
 ```sh
@@ -17,17 +17,17 @@ cargo run -p veyra-cli -- emit examples/demo.vyr
 - veyra: public integration facade.
 - cli: bounded input and command-line adapter.
 
-The language currently supports typed/inferred variables, scope, arithmetic, boolean expressions, loops, branches and print. The bytecode verifier validates jumps, slot indexes, stack heights and instruction forms; runtime checks operand types, initialization, arithmetic and resource bounds. This is not a security sandbox for hostile multi-tenant code: process isolation and external memory/CPU limits are still required. A versioned portable bytecode format is available; native ABI compatibility is not promised.
+The language currently supports immutable inferred/annotated bindings and explicit mutation, scope, arithmetic, boolean expressions, loops, branches and print. The bytecode verifier validates jumps, slot indexes, stack heights and instruction forms; runtime checks operand types, initialization, arithmetic and resource bounds. This is not a security sandbox for hostile multi-tenant code: process isolation and external memory/CPU limits are still required. A versioned portable bytecode format is available; native ABI compatibility is not promised.
 
 See [architecture](docs/architecture.md) for boundaries and outstanding work.
 
 ## Functions
 ```text
 fn factorial(n: int) -> int {
-    if n <= 1 { return 1; }
-    return n * factorial(n - 1);
+    if n <= 1 { return 1 }
+    return n * factorial(n - 1)
 }
-print(factorial(6));
+print(factorial(6))
 ```
 Module-scope functions have typed parameters and returns, forward calls, recursion, separate local frames and a configurable call-depth limit. Function bodies cannot capture entry locals. All reachable paths must return or loop. The verifier checks each function independently; the VM checks argument and return types and aggregate slot/operand limits.
 
@@ -59,3 +59,6 @@ The verifier and optimizer now share one basic-block CFG representation. The def
 Workspace packages omit explicit release numbers and disable publishing. Binary compatibility identifiers remain internal.
 
 Parser construction bounds total expression-tree depth, not merely individual chains. Verification checks local slot types consistently across all reachable paths. The VM also meters work proportional to expensive operations (string processing, arrays, local slots and host results), independently of instruction fuel. These are logical resource limits, not wall-clock or process-level isolation.
+
+## Language syntax
+`let name = value` introduces an immutable binding; `let mut name: int = value` permits reassignment. Parameters and range variables are immutable. Use `for i in start..end` for an exclusive integer range with bounds evaluated once, `while` for conditional loops and `loop` for an unconditional loop. `break` and `continue` affect the nearest enclosing loop. Semicolons remain optional at newlines, closing braces and EOF; line breaks inside parentheses and brackets do not terminate statements. Legacy type-first declarations are rejected. Typed declarations without an initializer use a defined zero/empty value. See [language reference](docs/language.md).

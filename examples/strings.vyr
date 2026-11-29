@@ -1,2 +1,4 @@
-fn greet(name: string) -> string { return "Hello, " + name; }
-print(greet("Rust"));
+fn greet(name: string) -> string {
+    return "Hello, " + name
+}
+print(greet("Rust"))

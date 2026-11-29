@@ -1,13 +1,9 @@
-# Original brace/semicolon syntax, extended with control flow.
-{
-    int x;
-    float y;
-    x = 1;
-    y = 3.14;
-    let total = x + y;
-    print(total);
-    while x < 5 {
-        x = x + 1;
-    }
-    print(x);
+// VeyraLang: immutable bindings by default, explicit mutation.
+let mut count: int = 1
+let factor = 3.14
+print(count + factor)
+
+while count < 5 {
+    count = count + 1
 }
+print(count)

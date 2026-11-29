@@ -59,9 +59,9 @@ pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Array
 pub struct Stmt { pub kind: StmtKind, pub span: Span }
 #[derive(Debug, Clone)]
 pub enum StmtKind {
-    Declare(Option<Type>, String, Option<Expr>), Assign(String, Expr), Print(Expr), Expr(Expr),
+    Declare(bool, Option<Type>, String, Option<Expr>), Assign(String, Expr), Print(Expr), Expr(Expr),
     Function(String, Vec<(String, Type)>, Type, Box<Stmt>), Return(Expr), Import(String), External(String,Vec<(String,Type)>,Type),
-    Block(Vec<Stmt>), If(Expr, Box<Stmt>, Option<Box<Stmt>>), While(Expr, Box<Stmt>),
+    Block(Vec<Stmt>), If(Expr, Box<Stmt>, Option<Box<Stmt>>), While(Expr, Box<Stmt>), For(String,Expr,Expr,Box<Stmt>), Loop(Box<Stmt>), Break, Continue,
 }
 pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
     if !matches!(tokens.last().map(|t| &t.kind), Some(Kind::Eof)) {
@@ -69,7 +69,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
     }
     let mut p = Parser { tokens, i: 0, depth: 0 };
     let mut stmts = Vec::new();
-    while !p.at(&Kind::Eof) { stmts.push(p.statement()?); }
+    while !p.at(&Kind::Eof) { if !p.eat(&Kind::Semi){stmts.push(p.statement()?);} }
     Ok(stmts)
 }
 struct Parser { tokens: Vec<Token>, i: usize, depth: u16 }
@@ -85,6 +85,11 @@ impl Parser {
     fn expect(&mut self, kind: &Kind) -> Result<Token, Diagnostic> {
         if self.at(kind) { Ok(self.next()) } else { Err(Diagnostic::new(self.current().span, format!("expected {kind:?}"))) }
     }
+    fn end_statement(&mut self)->Result<usize,Diagnostic>{
+        if self.at(&Kind::Semi){return Ok(self.next().span.end);}
+        if self.at(&Kind::RBrace)||self.at(&Kind::Eof){return Ok(self.tokens[self.i.saturating_sub(1)].span.end);}
+        Err(Diagnostic::new(self.current().span,"expected newline or semicolon"))
+    }
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
         if self.depth >= 128 { return Err(Diagnostic::new(self.current().span, "nesting limit exceeded")); }
         self.depth += 1; let result = f(self); self.depth -= 1; result
@@ -95,7 +100,7 @@ impl Parser {
         let mut stmts = Vec::new();
         while !self.at(&Kind::RBrace) {
             if self.at(&Kind::Eof) { return Err(Diagnostic::new(self.current().span, "unclosed block")); }
-            stmts.push(self.statement()?);
+            if !self.eat(&Kind::Semi){stmts.push(self.statement()?);}
         }
         let end = self.next().span.end;
         Ok(Stmt { kind: StmtKind::Block(stmts), span: Span { start, end } })
@@ -129,7 +134,7 @@ impl Parser {
                 self.expect(&Kind::RParen)?; self.expect(&Kind::Arrow)?;
                 let result=self.ty()?;
                 if external{
-                    let end=self.expect(&Kind::Semi)?.span.end;
+                    let end=self.end_statement()?;
                     return Ok(Stmt{span:Span{start,end},kind:StmtKind::External(name,params,result)});
                 }
                 let body = Box::new(self.block()?);
@@ -139,7 +144,7 @@ impl Parser {
             Kind::If => {
                 self.next(); let condition = self.expr(0)?;
                 let yes = Box::new(self.block()?);
-                let no = if self.eat(&Kind::Else) { Some(Box::new(self.block()?)) } else { None };
+                let no = if self.eat(&Kind::Else) { Some(Box::new(if self.at(&Kind::If){self.statement()?}else{self.block()?})) } else { None };
                 return Ok(Stmt { span: Span { start, end: no.as_ref().map_or(yes.span.end, |s| s.span.end) }, kind: StmtKind::If(condition, yes, no) });
             }
             Kind::While => {
@@ -147,12 +152,22 @@ impl Parser {
                 let body = Box::new(self.block()?);
                 return Ok(Stmt { span: Span { start, end: body.span.end }, kind: StmtKind::While(condition, body) });
             }
-            Kind::IntTy | Kind::FloatTy | Kind::BoolTy | Kind::CharTy | Kind::StringTy | Kind::Let => {
-                let ty=if self.eat(&Kind::Let){None}else{Some(self.ty()?)};
-                let tok = self.next();
-                let Kind::Ident(name) = tok.kind else { return Err(Diagnostic::new(tok.span, "expected variable name")); };
-                let init = if self.eat(&Kind::Assign) { Some(self.expr(0)?) } else { None };
-                StmtKind::Declare(ty, name, init)
+            Kind::For=>{
+                self.next();let name=self.name()?;self.expect(&Kind::In)?;
+                let low=self.expr(0)?;self.expect(&Kind::Range)?;let high=self.expr(0)?;
+                let body=Box::new(self.block()?);return Ok(Stmt{span:Span{start,end:body.span.end},kind:StmtKind::For(name,low,high,body)});
+            }
+            Kind::Loop=>{
+                self.next();let body=Box::new(self.block()?);
+                return Ok(Stmt{span:Span{start,end:body.span.end},kind:StmtKind::Loop(body)});
+            }
+            Kind::Break=>{self.next();StmtKind::Break}
+            Kind::Continue=>{self.next();StmtKind::Continue}
+            Kind::Let=>{
+                self.next();let mutable=self.eat(&Kind::Mut);let name=self.name()?;
+                let ty=if self.eat(&Kind::Colon){Some(self.ty()?)}else{None};
+                let init=if self.eat(&Kind::Assign){Some(self.expr(0)?)}else{None};
+                StmtKind::Declare(mutable,ty,name,init)
             }
             Kind::Print => { self.next(); self.expect(&Kind::LParen)?; let e = self.expr(0)?; self.expect(&Kind::RParen)?; StmtKind::Print(e) }
             Kind::Ident(name) if matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(Kind::Assign)) => {
@@ -160,7 +175,7 @@ impl Parser {
             }
             _ => StmtKind::Expr(self.expr(0)?),
         };
-        let end = self.expect(&Kind::Semi)?.span.end;
+        let end = self.end_statement()?;
         Ok(Stmt { kind, span: Span { start, end } })
     }
     fn expr(&mut self, min: u8) -> Result<Expr, Diagnostic> { self.nested(|p| p.expr_inner(min)) }

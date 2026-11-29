@@ -1,1 +1,3 @@
-fn square(n: int) -> int { return n * n; }
+fn square(n: int) -> int {
+    return n * n
+}

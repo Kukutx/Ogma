@@ -1,0 +1,25 @@
+# VeyraLang language reference
+
+The language is statically typed and embeddable. Its syntax takes inspiration from Rust and Go without claiming source compatibility.
+
+```text
+fn sum(values: int[]) -> int {
+    let mut total: int = 0
+    for i in 0..len(values) {
+        total = total + values[i]
+    }
+    return total
+}
+
+let values = [1, 2, 3, 4]
+print(sum(values))
+```
+
+- Bindings are immutable unless declared with `let mut`. Parameters and range variables are immutable; lexical shadowing is permitted in inner blocks.
+- Types are `int` (signed 64-bit), `float` (64-bit), `bool`, `char`, `string`, and homogeneous scalar arrays `T[]`. An explicit typed declaration without a value is zero/empty initialized.
+- Statements end at a semicolon, a qualifying newline, a closing brace or EOF. Parentheses and brackets suppress newline insertion. Operators and a following block opener continue a line.
+- Ranges use `start..end` with an exclusive upper bound. Both bounds are evaluated once, before the iterator binding is introduced. Empty or reversed ranges execute no iterations.
+- `loop`, `while`, `for`, `break`, `continue`, `if / else if / else` are supported.
+- Functions use `fn name(parameter: Type) -> Type`. All reachable terminating paths return a value. Modules use explicit imports and qualified names. Host capabilities use `extern fn` and explicit registration.
+- Arithmetic overflow, division by zero, invalid indexing and exhausted execution budgets produce diagnostics.
+- The current compiler emits verified portable bytecode. Native code generation, generics, algebraic data types and expression-valued blocks are not yet implemented.

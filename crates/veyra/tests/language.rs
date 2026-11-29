@@ -1,13 +1,13 @@
 use veyra::{compile, run, parser::Value};
 #[test]
 fn legacy_program_and_promotion() {
-    let result = run("{int x; float y; float c; float d; x = 1; y = 3.14; c = x + y; d = x + y + c; print(d);}", 1000).unwrap();
+    let result = run("{let x = 1; let y = 3.14; let c: float = x + y; let d = x + y + c; print(d);}", 1000).unwrap();
     let Value::Float(v) = result.output[0] else { panic!("expected float") };
     assert!((v - 8.28).abs() < 1e-10);
 }
 #[test]
 fn precedence_scopes_and_loops() {
-    let result = run("let x = 2 + 3 * 4; {let x = 'é'; print(x);} while x > 10 {x = x - 1;} if x == 10 {print(x);} else {print(0);}", 1000).unwrap();
+    let result = run("let mut x = 2 + 3 * 4; {let x = 'é'; print(x);} while x > 10 {x = x - 1;} if x == 10 {print(x);} else {print(0);}", 1000).unwrap();
     assert_eq!(result.output, vec![Value::Char('é'), Value::Int(10)]);
 }
 #[test]
@@ -17,7 +17,7 @@ fn short_circuit() {
 }
 #[test]
 fn rejects_bad_sources() {
-    for s in ["int x; x = true;", "print(unknown);", "let x;", "int x; int x;", "if 1 {print(0);}", "int x; @", "{int x;", "print(1.);"] {
+    for s in ["let mut x: int; x = true;", "print(unknown);", "let x;", "let x: int; let x: int;", "if 1 {print(0);}", "let x: int; @", "{let x: int;", "print(1.);"] {
         assert!(compile(s).is_err(), "{s}");
     }
 }
@@ -68,7 +68,7 @@ fn portable_module_roundtrip_and_malformed_input(){
 
 #[test]
 fn optimization_preserves_results_and_faults(){
-    let source="fn calc(n: int) -> int {while n > 0 {n = n - (1+0);} if n == 0 {return (2+3)*(4+5);} return 0;} print(calc(3)); print(!(true)); print(1+2.5);";
+    let source="fn calc(n: int) -> int {let mut n = n; while n > 0 {n = n - (1+0);} if n == 0 {return (2+3)*(4+5);} return 0;} print(calc(3)); print(!(true)); print(1+2.5);";
     let plain=compile(source).unwrap();let opt=veyra::compile_optimized(source).unwrap();
     let a=veyra::vm::execute(&plain,1000).unwrap();
     let b=veyra::vm::execute(&opt,1000).unwrap();
@@ -96,7 +96,7 @@ fn host_output_is_bounded_and_fallible(){
 #[test]
 fn utf8_strings_functions_and_codec(){
     use veyra::bytecode::{codec,VerifyLimits};
-    let src=r#"fn greet(x: string) -> string {return "你好, " + x;} string empty; print(empty); print(greet("Rust")); print("é" == "é"); print("a" != "b");"#;
+    let src=r#"fn greet(x: string) -> string {return "你好, " + x;} let empty: string; print(empty); print(greet("Rust")); print("é" == "é"); print("a" != "b");"#;
     let p=compile(src).unwrap();let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
     let expected=vec![Value::String("".into()),Value::String("你好, Rust".into()),Value::Bool(true),Value::Bool(true)];
     assert_eq!(veyra::vm::execute(&decoded,1000).unwrap().output,expected);
@@ -106,7 +106,7 @@ fn utf8_strings_functions_and_codec(){
 #[test]
 fn string_limits_and_errors(){
     use veyra::vm::{Limits,execute_with_limits};
-    let p=compile(r#"let s="a"; while true {s=s+s;}"#).unwrap();
+    let p=compile(r#"let mut s="a"; while true {s=s+s;}"#).unwrap();
     assert!(execute_with_limits(&p,Limits{string_alloc_bytes:6,..Default::default()}).unwrap_err().message.contains("allocation budget"));
     let p=compile(r#"print("abc"); print("abc");"#).unwrap();
     assert!(execute_with_limits(&p,Limits{output_bytes:5,..Default::default()}).unwrap_err().message.contains("output byte"));
@@ -118,7 +118,7 @@ fn string_limits_and_errors(){
 #[test]
 fn arrays_functions_and_roundtrip(){
     use veyra::bytecode::{codec,VerifyLimits};
-    let src=r#"fn sum(a: int[]) -> int {let i=0;let total=0;while i<len(a) {total=total+a[i];i=i+1;}return total;} int[] empty;print(len(empty));let values=[1,2,3*4];print(sum(values));print(["你好","Rust"][1]);"#;
+    let src=r#"fn sum(a: int[]) -> int {let mut i=0;let mut total=0;while i<len(a) {total=total+a[i];i=i+1;}return total;} let empty: int[];print(len(empty));let values=[1,2,3*4];print(sum(values));print(["你好","Rust"][1]);"#;
     let expected=vec![Value::Int(0),Value::Int(15),Value::String("Rust".into())];
     let p=veyra::compile_optimized(src).unwrap();let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
     assert_eq!(veyra::vm::execute(&decoded,1000).unwrap().output,expected);
@@ -129,7 +129,7 @@ fn arrays_functions_and_roundtrip(){
 fn array_bounds_types_and_budgets(){
     use veyra::vm::{Limits,execute_with_limits};
     for src in ["let x=[];","let x=[1,true];","let x=[[1]];","print([1][true]);","print(len(1));","print([1]==[1]);","fn f(x: int[]) -> int {return len(x);} print(f([true]));"]{assert!(compile(src).is_err(),"{src}");}
-    for src in ["print([1][-1]);","print([1][1]);","int[] x; print(x[0]);"]{assert!(run(src,100).unwrap_err().message.contains("out of bounds"));}
+    for src in ["print([1][-1]);","print([1][1]);","let x: int[]; print(x[0]);"]{assert!(run(src,100).unwrap_err().message.contains("out of bounds"));}
     let p=compile("while true {let x=[1,2];}").unwrap();assert!(execute_with_limits(&p,Limits{array_alloc_elements:3,..Default::default()}).unwrap_err().message.contains("allocation budget"));
     let p=compile("print([1,2]);print([3,4]);").unwrap();assert!(execute_with_limits(&p,Limits{output_array_elements:3,..Default::default()}).unwrap_err().message.contains("output array element"));
 }
@@ -210,7 +210,7 @@ fn shared_cfg_prunes_dead_paths_without_changing_faults(){
     let count=|p:&veyra::bytecode::Program|p.bodies().iter().map(|b|b.code.len()).sum::<usize>();
     assert!(count(&opt)<count(&p));let data=codec::encode(&opt).unwrap();assert_eq!(vm::execute(&codec::decode(&data,VerifyLimits::default()).unwrap(),1000).unwrap().output,b.output);
     for seed in 0..64 {
-        let s=format!("let x={seed}; while x<64 {{if false {{print(1/0);}} x=x+1;}} print(x);");
+        let s=format!("let mut x={seed}; while x<64 {{if false {{print(1/0);}} x=x+1;}} print(x);");
         let p=compile(&s).unwrap();let q=veyra::compile_optimized(&s).unwrap();
         assert_eq!(vm::execute(&p,2000).unwrap().output,vm::execute(&q,2000).unwrap().output);
     }
@@ -235,4 +235,40 @@ fn work_budget_accounts_for_expensive_operations(){
     assert_eq!(execute_with_limits(&p,Limits::default()).unwrap().output,vec![Value::Bool(true)]);
     let p=compile("print([1,2,3,4]);").unwrap();
     assert!(execute_with_limits(&p,Limits{work:10,..Default::default()}).unwrap_err().message.contains("work budget"));
+}
+
+#[test]
+fn modern_bindings_ranges_and_loop_control(){
+    let src=r#"
+fn sum(n: int) -> int {
+    let mut total: int = 0
+    for i in 0..n {
+        if i == 2 { continue }
+        else if i == 5 { break }
+        total = total + i
+    }
+    return total
+}
+let mut n = 0
+loop {
+    n = n + 1
+    if n == 3 { break }
+}
+print(sum(10))
+print(n)
+print(
+    1 +
+    2
+)
+"#;
+    let expected=vec![Value::Int(8),Value::Int(3),Value::Int(3)];
+    assert_eq!(run(src,1000).unwrap().output,expected);
+    assert_eq!(veyra::vm::execute(&veyra::compile_optimized(src).unwrap(),1000).unwrap().output,expected);
+    for s in ["let x=1; x=2;","fn f(x: int)->int{x=2;return x;}","break;","continue;","for i in 0..2 {i=1;}","for i in true..2 {}","int x;","let x=1 let y=2"]{assert!(compile(s).is_err(),"{s}");}
+    assert_eq!(run("for i in 9223372036854775806..9223372036854775807 {print(i)}",100).unwrap().output,vec![Value::Int(9223372036854775806)]);
+}
+#[test]
+fn range_bounds_once_and_nested_loop_control(){
+    let s="let mut n=3; for i in 0..n {n=n-1; for j in 0..2 {if j==0 {continue;} print(i);break;}}";
+    assert_eq!(run(s,500).unwrap().output,vec![Value::Int(0),Value::Int(1),Value::Int(2)]);
 }

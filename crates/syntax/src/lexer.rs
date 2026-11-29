@@ -3,8 +3,8 @@ use crate::{Diagnostic, Span};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Int(i64), Float(f64), Bool(bool), Char(char), String(String), Ident(String),
-    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Print, If, Else, While, Fn, Return, Import, Len, Extern,
-    LBrace, RBrace, LParen, RParen, LBracket, RBracket, Semi, Assign, Comma, Colon, Arrow, Dot,
+    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Mut, Print, If, Else, While, For, In, Loop, Break, Continue, Fn, Return, Import, Len, Extern,
+    LBrace, RBrace, LParen, RParen, LBracket, RBracket, Semi, Assign, Comma, Colon, Arrow, Dot, Range,
     Plus, Minus, Star, Slash, Percent, Bang, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Eof,
 }
 #[derive(Debug, Clone)]
@@ -12,7 +12,8 @@ pub struct Token { pub kind: Kind, pub span: Span }
 pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
     let b = source.as_bytes();
     let mut i = 0;
-    let mut tokens = Vec::new();
+    let mut tokens:Vec<Token> = Vec::new();
+    let mut groups=0usize;
     while i < b.len() {
         let start = i;
         let c = b[i]; i += 1;
@@ -24,7 +25,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         let kind = match c {
             b'0'..=b'9' => {
                 while b.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
-                let float = b.get(i) == Some(&b'.');
+                let float = b.get(i) == Some(&b'.') && b.get(i+1)!=Some(&b'.');
                 if float {
                     i += 1;
                     if !b.get(i).is_some_and(u8::is_ascii_digit) {
@@ -45,7 +46,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') { i += 1; }
                 match &source[start..i] {
                     "int" => Kind::IntTy, "float" => Kind::FloatTy, "bool" => Kind::BoolTy,
-                    "char" => Kind::CharTy, "string" => Kind::StringTy, "let" => Kind::Let, "print" => Kind::Print,
+                    "char" => Kind::CharTy, "string" => Kind::StringTy, "let" => Kind::Let, "mut"=>Kind::Mut, "for"=>Kind::For, "in"=>Kind::In, "loop"=>Kind::Loop, "break"=>Kind::Break, "continue"=>Kind::Continue, "print" => Kind::Print,
                     "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "extern" => Kind::Extern, "return" => Kind::Return, "import" => Kind::Import, "len" => Kind::Len,
                     "true" | "True" => Kind::Bool(true), "false" | "False" => Kind::Bool(false),
                     s => Kind::Ident(s.to_owned()),
@@ -82,7 +83,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 i += 1; Kind::Char(v)
             }
             b'[' => Kind::LBracket, b']' => Kind::RBracket, b'{' => Kind::LBrace, b'}' => Kind::RBrace, b'(' => Kind::LParen, b')' => Kind::RParen,
-            b';' => Kind::Semi, b'+' => Kind::Plus, b'-' if b.get(i) == Some(&b'>') => { i += 1; Kind::Arrow }, b'-' => Kind::Minus, b',' => Kind::Comma, b':' => Kind::Colon, b'.' => Kind::Dot, b'*' => Kind::Star,
+            b';' => Kind::Semi, b'+' => Kind::Plus, b'-' if b.get(i) == Some(&b'>') => { i += 1; Kind::Arrow }, b'-' => Kind::Minus, b',' => Kind::Comma, b':' => Kind::Colon, b'.' if b.get(i)==Some(&b'.')=>{i+=1;Kind::Range}, b'.' => Kind::Dot, b'*' => Kind::Star,
             b'/' => Kind::Slash, b'%' => Kind::Percent,
             b'=' if b.get(i) == Some(&b'=') => { i += 1; Kind::Eq }
             b'!' if b.get(i) == Some(&b'=') => { i += 1; Kind::Ne }
@@ -93,8 +94,26 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             b'=' => Kind::Assign, b'!' => Kind::Bang, b'<' => Kind::Lt, b'>' => Kind::Gt,
             _ => return Err(Diagnostic::new(Span { start, end: start + source[start..].chars().next().unwrap().len_utf8() }, "unexpected character")),
         };
+        // Newline terminates a complete statement outside parentheses/brackets.
+        // Operators and a following block opener continue the previous line.
+        if groups==0 {
+            if let Some(last)=tokens.last(){
+                if ends_statement(&last.kind)&&!continues_statement(&kind)&&b[last.span.end..start].contains(&b'\n'){
+                    let end=last.span.end;
+                    tokens.push(Token{kind:Kind::Semi,span:Span{start:end,end}});
+                }
+            }
+        }
+        match kind{Kind::LParen|Kind::LBracket=>groups+=1,Kind::RParen|Kind::RBracket=>groups=groups.saturating_sub(1),_=>{}}
         tokens.push(Token { kind, span: Span { start, end: i } });
     }
     tokens.push(Token { kind: Kind::Eof, span: Span { start: i, end: i } });
     Ok(tokens)
+}
+
+fn ends_statement(k:&Kind)->bool{
+    matches!(k,Kind::Int(_)|Kind::Float(_)|Kind::Bool(_)|Kind::Char(_)|Kind::String(_)|Kind::Ident(_)|Kind::RParen|Kind::RBracket|Kind::IntTy|Kind::FloatTy|Kind::BoolTy|Kind::CharTy|Kind::StringTy|Kind::Break|Kind::Continue)
+}
+fn continues_statement(k:&Kind)->bool{
+    matches!(k,Kind::Semi|Kind::RBrace|Kind::LBrace|Kind::Else|Kind::Comma|Kind::Colon|Kind::Assign|Kind::Arrow|Kind::Dot|Kind::Range|Kind::Plus|Kind::Minus|Kind::Star|Kind::Slash|Kind::Percent|Kind::Eq|Kind::Ne|Kind::Lt|Kind::Le|Kind::Gt|Kind::Ge|Kind::And|Kind::Or)
 }
