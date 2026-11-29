@@ -426,3 +426,29 @@ fn arrays_validate_scalar_invariants_and_cache_logical_resource_costs(){
     let limits=Limits{string_alloc_bytes:5,..Limits::default()};
     assert!(vm::execute_with_host(&p,limits,&mut Vec::new(),&mut host).unwrap_err().message.contains("allocation budget"));
 }
+
+#[test]
+fn large_integer_matches_dispatch_logarithmically_and_evaluate_one_arm(){
+    use ogma::{bytecode::{codec,VerifyLimits,HostSignature,Type},vm::{self,Limits,host::Registry}};
+    let mut source=String::from("extern fn observe(n:int)->int; fn choose(n:int)->int = match n {");
+    // Deliberately reverse source order and include the signed boundaries.
+    source.push_str("-9223372036854775808=>observe(1000),9223372036854775807=>observe(1001),");
+    for i in (0..128).rev(){source.push_str(&format!("{i}=>observe({i}),"));}
+    source.push_str("_=>observe(-1),}; print(choose(127));print(choose(0));print(choose(-5));print(choose(9223372036854775807));print(choose(-9223372036854775808));");
+    let p=compile(&source).unwrap();
+    let q=ogma::optimizer::optimize_default(&p,VerifyLimits::default()).unwrap();
+    let q=codec::decode(&codec::encode(&q).unwrap(),VerifyLimits::default()).unwrap();
+    for program in [&p,&q]{
+        let mut seen=Vec::new();let mut out=Vec::new();
+        let mut host=Registry::new();
+        host.register(HostSignature{name:"observe".into(),params:vec![Type::Int],result:Type::Int},|args|{
+            seen.push(args[0].clone());Ok(args[0].clone())
+        }).unwrap();
+        let steps=vm::execute_with_host(program,Limits{fuel:300,..Default::default()},&mut out,&mut host).unwrap();
+        drop(host);
+        let expected=vec![Value::Int(127),Value::Int(0),Value::Int(-1),Value::Int(1001),Value::Int(1000)];
+        assert_eq!(seen,expected);assert_eq!(out,expected);
+        assert!(steps<300);
+    }
+    assert!(compile("print(match 0 {0=>1,1=>2,2=>3,3=>4,4=>5,5=>6,6=>7,7=>8,0=>9,_=>0});").unwrap_err().message.contains("duplicate match pattern"));
+}

@@ -1,8 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap,BTreeSet};
 use ogma_diagnostics::{Diagnostic, Span};
 use ogma_syntax::parser::{Expr, ExprKind, Op, Pattern, Stmt, StmtKind, Type, Value};
 
 pub use ogma_bytecode::{Body, Instruction, Located, Program, VerifyLimits};
+// Matchable scalar keys have a total order. Float and array patterns are
+// excluded by the language, so no partial-order or NaN semantics enter here.
+#[derive(PartialEq,Eq,PartialOrd,Ord)]
+enum MatchKey<'a>{Int(i64),Bool(bool),Char(char),String(&'a str)}
+impl<'a> MatchKey<'a>{
+    fn of(value:&'a Value)->Option<Self>{
+        Some(match value{
+            Value::Int(n)=>Self::Int(*n),Value::Bool(b)=>Self::Bool(*b),
+            Value::Char(c)=>Self::Char(*c),Value::String(s)=>Self::String(s),
+            _=>return None,
+        })
+    }
+}
 #[derive(Clone)]
 struct Signature { id: Option<usize>, params: Vec<Type>, result: Type }
 pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
@@ -174,6 +187,51 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
+    // Generate a balanced dispatch tree for large integer matches. Every
+    // leaf transfers control to exactly one arm or the common wildcard.
+    // Arms themselves remain in source order for deterministic diagnostics.
+    fn integer_dispatch(&mut self,slot:usize,keys:&[(i64,usize)],span:Span,edges:&mut Vec<(usize,usize)>,fallback:usize){
+        use Instruction::*;
+        if keys.len()==1{
+            let (value,arm)=keys[0];
+            self.emit(Load(slot),span);self.emit(Push(Value::Int(value)),span);
+            self.emit(Binary(Op::Eq),span);
+            let mismatch=self.emit(JumpFalse(0),span);
+            edges.push((self.emit(Jump(0),span),arm));
+            self.patch(mismatch);
+            edges.push((self.emit(Jump(0),span),fallback));
+            return;
+        }
+        let mid=keys.len()/2;
+        self.emit(Load(slot),span);self.emit(Push(Value::Int(keys[mid].0)),span);
+        self.emit(Binary(Op::Lt),span);
+        let right=self.emit(JumpFalse(0),span);
+        self.integer_dispatch(slot,&keys[..mid],span,edges,fallback);
+        self.patch(right);
+        self.integer_dispatch(slot,&keys[mid..],span,edges,fallback);
+    }
+    fn integer_match(&mut self,slot:usize,arms:&[(Pattern,Expr)],span:Span)->Result<Type,Diagnostic>{
+        use Instruction::*;
+        let fallback=arms.len()-1;
+        let mut keys:Vec<_>=arms.iter().enumerate().filter_map(|(i,(pattern,_))|
+            if let Pattern::Literal(Value::Int(n))=pattern{Some((*n,i))}else{None}).collect();
+        keys.sort_unstable_by_key(|(n,_)|*n);
+        let mut edges=Vec::new();
+        self.integer_dispatch(slot,&keys,span,&mut edges,fallback);
+        let mut starts=Vec::with_capacity(arms.len());
+        let mut ends=Vec::new();let mut result=None;
+        for (i,(_,arm)) in arms.iter().enumerate(){
+            starts.push(self.code.len());
+            let actual=self.expr(arm)?;
+            if result.is_some_and(|t|t!=actual){return Err(Diagnostic::new(arm.span,"match arm types must agree"));}
+            result=Some(actual);
+            if i!=fallback{ends.push(self.emit(Jump(0),arm.span));}
+        }
+        for (edge,arm) in edges{self.patch_to(edge,starts[arm]);}
+        for edge in ends{self.patch(edge);}
+        self.release_slot(slot,Type::Int);
+        result.ok_or_else(||Diagnostic::new(span,"empty match"))
+    }
     fn condition(&mut self, e: &Expr) -> Result<(), Diagnostic> {
         if self.expr(e)? == Type::Bool { Ok(()) } else { Err(Diagnostic::new(e.span, "condition must be bool")) }
     }
@@ -187,21 +245,22 @@ impl<'a> Compiler<'a> {
                 if !matches!(ty,Type::Int|Type::Bool|Type::Char|Type::String){
                     return Err(Diagnostic::new(subject.span,"match requires int, bool, char or string"));
                 }
-                let mut seen:Vec<&Value>=Vec::new();let mut complete=false;
+                let mut seen=BTreeSet::new();let mut complete=false;
                 for (pattern,arm) in arms{
                     if complete{return Err(Diagnostic::new(arm.span,"unreachable match arm"));}
                     match pattern{
                         Pattern::Wildcard=>complete=true,
                         Pattern::Literal(value)=>{
                             if value.ty()!=ty{return Err(Diagnostic::new(arm.span,"match pattern type mismatch"));}
-                            if seen.contains(&value){return Err(Diagnostic::new(arm.span,"duplicate match pattern"));}
-                            seen.push(value);
+                            let key=MatchKey::of(value).ok_or_else(||Diagnostic::new(arm.span,"unsupported match pattern"))?;
+                            if !seen.insert(key){return Err(Diagnostic::new(arm.span,"duplicate match pattern"));}
                             if ty==Type::Bool&&seen.len()==2{complete=true;}
                         }
                     }
                 }
                 if !complete{return Err(Diagnostic::new(e.span,"non-exhaustive match"));}
                 let slot=self.allocate_slot(ty);self.emit(Store(slot),subject.span);
+                if ty==Type::Int&&seen.len()>=8{return self.integer_match(slot,arms,subject.span);}
                 let mut result=None;let mut ends=Vec::new();
                 for (i,(pattern,arm)) in arms.iter().enumerate(){
                     let last=i+1==arms.len();
