@@ -66,3 +66,6 @@ Parser construction bounds total expression-tree depth, not merely individual ch
 Functions may return a final expression without a semicolon, or use a compact expression body (`fn square(x: int) -> int = x * x`). Conditional expressions (`let value = if ready { 1 } else { 0 }`) evaluate one branch and require identical branch types. Multiline parameter, argument and array lists accept trailing commas.
 
 Ogma is named after Ogma, associated in Irish mythology with speech and the ogham alphabet. Pattern matching supports exhaustive scalar dispatch with one subject evaluation, duplicate/unreachable arm diagnostics, and typed result joins. Mixed integer/float comparisons preserve exact ordering at the integer precision boundary; mixed arithmetic still promotes to float.
+
+
+Runtime stack limits are applied to executed instructions and aggregate active call frames, not unused function maxima. Calls reject insufficient result capacity before invoking host code. Cached dependencies still count toward the longest allowed import path, and custom optimizer passes are reverified at each boundary.
