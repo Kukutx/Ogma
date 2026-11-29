@@ -25,9 +25,9 @@ pub struct Session<'p,'h,S:?Sized,H:?Sized>{
 fn error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
 impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
     pub fn new(program:&'p Program,limits:Limits,sink:&'h mut S,host:&'h mut H)->Result<Self,Diagnostic>{
-        if program.slot_count()>limits.slots||program.max_stack()>limits.stack||program.slot_count()>limits.work{return Err(error("runtime memory limits exceeded"));}
+        if program.slot_count()>limits.slots||program.slot_count()>limits.work{return Err(error("runtime memory limits exceeded"));}
         Ok(Self{program,sink,host,limits,state:State::Active,metrics:Metrics{peak_slots:program.slot_count(),work:program.slot_count(),..Metrics::default()},
-            frames:Vec::new(),slots:vec![None;program.slot_count()],stack:Vec::with_capacity(program.max_stack()),
+            frames:Vec::new(),slots:vec![None;program.slot_count()],stack:Vec::new(),
             body:0,pc:0,slot_base:0,stack_base:0})
     }
     pub fn metrics(&self)->Metrics{self.metrics}
@@ -53,6 +53,11 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
         self.metrics.work=charge(self.metrics.work,1,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
         self.metrics.steps+=1;self.pc+=1;
         use Instruction::*;
+        // Static per-body maxima are verification facts, not actual global
+        // stack usage. Meter each growth before mutating the operand stack.
+        if matches!(&loc.instruction,Push(_)|Load(_)|MakeArray(_,0))&&self.stack.len()>=self.limits.stack{
+            return Err(err("operand stack limit exceeded"));
+        }
         match &loc.instruction{
             Push(v)=>self.stack.push(v.clone()),
             Load(i)=>{
