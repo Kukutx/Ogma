@@ -340,3 +340,28 @@ fn exact_mixed_numeric_comparison_and_minimum_literal(){
     assert!(compile("print(9223372036854775808)").is_err());
     assert!(run("print(--9223372036854775808)",100).unwrap_err().message.contains("overflow"));
 }
+
+
+#[test]
+fn stack_exhaustion_does_not_invoke_host_or_enter_an_impossible_call(){
+    use ogma::{bytecode::{HostSignature,Type},vm::{self,Limits,Session,host::Registry}};
+    for source in [
+        "extern fn tick()->int; fn f()->int = 2 + tick(); print(1 + f());",
+        "extern fn tick()->int; fn g()->int = tick(); fn f()->int = 2 + g(); print(1 + f());",
+    ]{
+        let p=compile(source).unwrap();
+        assert_eq!(p.max_stack(),2);
+        let mut calls=0;
+        let mut host=Registry::new();
+        host.register(HostSignature{name:"tick".into(),params:vec![],result:Type::Int},|_|{calls+=1;Ok(Value::Int(3))}).unwrap();
+        let mut out=Vec::new();
+        let mut session=Session::new(&p,Limits{stack:2,..Default::default()},&mut out,&mut host).unwrap();
+        let e=session.run_slice(100).unwrap_err();
+        assert!(e.message.contains("stack limit"),"{}",e.message);
+        assert_eq!(session.metrics().host_calls,0);
+        assert_eq!(session.run_slice(100).unwrap_err(),e);
+        drop(session);drop(host);assert_eq!(calls,0);assert!(out.is_empty());
+    }
+    let p=compile("fn f()->int = 2; print(1 + f());").unwrap();
+    assert_eq!(vm::execute_with_limits(&p,Limits{stack:2,..Default::default()}).unwrap().output,vec![Value::Int(3)]);
+}
