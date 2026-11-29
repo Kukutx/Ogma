@@ -170,11 +170,29 @@ mod typed_tests{
         let bad=Body{code:code(vec![Push(Value::Bool(true)),Return]),..callee};
         assert!(Program::module(vec![entry,bad],VerifyLimits::default()).is_err());
     }
-    #[test]fn rejects_excessive_analysis_state(){
+    #[test]fn compact_initialization_state_and_bounded_analysis(){
         use Instruction::*;
-        let mut ops=Vec::new();
-        for i in 0..140{ops.push(Jump(i+1));}
-        ops.push(Halt);
-        assert!(p(ops,65_536).unwrap_err().message.contains("analysis memory"));
+        let chain=|blocks:usize|{
+            let mut ops:Vec<_>=(0..blocks).map(|i|Jump(i+1)).collect();
+            ops.push(Halt);ops
+        };
+        // This valid program used to exhaust the per-block type-vector budget.
+        assert!(p(chain(140),65_536).is_ok());
+        assert!(p(chain(2200),65_536).unwrap_err().message.contains("analysis memory"));
+    }
+    #[test]fn definite_initialization_across_word_boundaries(){
+        use Instruction::*;
+        let joined=|right:Instruction|vec![
+            Push(Value::Bool(true)),JumpFalse(5),
+            Push(Value::Int(1)),Store(64),Jump(7),
+            Push(Value::Int(2)),right,Load(64),Pop,Halt
+        ];
+        assert!(p(joined(Store(64)),65).is_ok());
+        // Other path initialized a different bit in the preceding word.
+        assert!(p(joined(Store(63)),65).unwrap_err().message.contains("not definitely initialized"));
+        let bad=vec![Push(Value::Bool(true)),JumpFalse(5),
+            Push(Value::Int(1)),Store(64),Jump(7),
+            Push(Value::Bool(false)),Store(64),Halt];
+        assert!(p(bad,65).unwrap_err().message.contains("local type changed"));
     }
 }
