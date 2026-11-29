@@ -2,46 +2,84 @@ use crate::{Diagnostic, Span};
 use crate::lexer::{Kind, Token};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Type { Int, Float, Bool, Char, String, Array(Scalar) }
+pub enum Type { Int, Float, Bool, Char, String, Array(Scalar), NestedArray(Scalar,ArrayRank) }
+pub const MAX_ARRAY_RANK:u8=8;
+// The private field prevents construction of noncanonical nested ranks.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ArrayRank(u8);
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Scalar{Int,Float,Bool,Char,String}
 impl Scalar{
     pub fn ty(self)->Type{match self{Self::Int=>Type::Int,Self::Float=>Type::Float,Self::Bool=>Type::Bool,Self::Char=>Type::Char,Self::String=>Type::String}}
 }
 impl Type{
-    pub fn scalar(self)->Option<Scalar>{Some(match self{Self::Int=>Scalar::Int,Self::Float=>Scalar::Float,Self::Bool=>Scalar::Bool,Self::Char=>Scalar::Char,Self::String=>Scalar::String,Self::Array(_)=>return None})}
+    pub fn scalar(self)->Option<Scalar>{let (base,rank)=self.base_rank();(rank==0).then_some(base)}
+    pub fn base_rank(self)->(Scalar,u8){
+        match self{
+            Self::Int=>(Scalar::Int,0),Self::Float=>(Scalar::Float,0),Self::Bool=>(Scalar::Bool,0),
+            Self::Char=>(Scalar::Char,0),Self::String=>(Scalar::String,0),
+            Self::Array(s)=>(s,1),Self::NestedArray(s,r)=>(s,r.0),
+        }
+    }
+    pub fn from_rank(base:Scalar,rank:u8)->Option<Self>{
+        Some(match rank{0=>base.ty(),1=>Self::Array(base),2..=MAX_ARRAY_RANK=>Self::NestedArray(base,ArrayRank(rank)),_=>return None})
+    }
+    pub fn array_of(element:Self)->Option<Self>{
+        let (base,rank)=element.base_rank();Self::from_rank(base,rank+1)
+    }
+    pub fn array_element(self)->Option<Self>{
+        let (base,rank)=self.base_rank();Self::from_rank(base,rank.checked_sub(1)?)
+    }
 }
 pub const MAX_ARRAY_ELEMENTS:usize=1024;
+// Bound the logical expansion as well as each physical backing array.
+pub const MAX_LOGICAL_ARRAY_ELEMENTS:usize=1_048_576;
+const MAX_ARRAY_STRING_BYTES:usize=MAX_ARRAY_ELEMENTS*MAX_STRING_BYTES;
 #[derive(Debug,Clone,PartialEq)]
-pub struct Array{element:Scalar,values:std::sync::Arc<[Value]>,string_bytes:usize}
+pub struct Array{element:Type,values:std::sync::Arc<[Value]>,string_bytes:usize,logical_elements:usize}
 impl Array{
     pub fn new(element:Scalar,values:Vec<Value>)->Result<Self,&'static str>{
+        Self::from_values(element.ty(),values)
+    }
+    pub fn from_values(element:Type,values:Vec<Value>)->Result<Self,&'static str>{
+        Type::array_of(element).ok_or("array nesting limit exceeded")?;
         if values.len()>MAX_ARRAY_ELEMENTS{return Err("array length limit exceeded");}
         let mut string_bytes=0usize;
+        let mut logical_elements=values.len();
         for value in &values{
-            if value.ty()!=element.ty(){return Err("array element type mismatch");}
+            if value.ty()!=element{return Err("array element type mismatch");}
             match value{
                 Value::Float(x) if !x.is_finite()=>return Err("non-finite array element"),
                 Value::String(s)=>{
                     if s.len()>MAX_STRING_BYTES{return Err("array string too large");}
-                    string_bytes=string_bytes.checked_add(s.len()).ok_or("array string size overflow")?;
+                }
+                Value::Array(a)=>{
+                    logical_elements=logical_elements.checked_add(a.logical_elements)
+                        .filter(|n|*n<=MAX_LOGICAL_ARRAY_ELEMENTS).ok_or("logical array size limit exceeded")?;
                 }
                 _=>{}
             }
+            string_bytes=string_bytes.checked_add(value.string_bytes())
+                .filter(|n|*n<=MAX_ARRAY_STRING_BYTES).ok_or("array string size limit exceeded")?;
         }
-        Ok(Self{element,values:values.into(),string_bytes})
+        Ok(Self{element,values:values.into(),string_bytes,logical_elements})
     }
-    pub fn element(&self)->Scalar{self.element}
+    /// Base scalar type (unchanged for rank-one arrays).
+    pub fn element(&self)->Scalar{self.element.base_rank().0}
+    /// Exact immediate element type, including nested array rank.
+    pub fn element_type(&self)->Type{self.element}
+    pub fn ty(&self)->Type{Type::array_of(self.element).expect("validated array type")}
     pub fn values(&self)->&[Value]{&self.values}
     /// Cached logical string size, counting repeated elements separately.
     pub fn string_bytes(&self)->usize{self.string_bytes}
+    pub fn logical_elements(&self)->usize{self.logical_elements}
 }
 pub const MAX_STRING_BYTES: usize = 65_536;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value { Int(i64), Float(f64), Bool(bool), Char(char), String(std::sync::Arc<str>), Array(Array) }
 impl Value {
     pub fn string_bytes(&self)->usize { match self{Self::String(s)=>s.len(),Self::Array(a)=>a.string_bytes(),_=>0} }
-    pub fn ty(&self) -> Type { match self { Self::Int(_) => Type::Int, Self::Float(_) => Type::Float, Self::Bool(_) => Type::Bool, Self::Char(_) => Type::Char, Self::String(_) => Type::String, Self::Array(a)=>Type::Array(a.element()) } }
+    pub fn ty(&self) -> Type { match self { Self::Int(_) => Type::Int, Self::Float(_) => Type::Float, Self::Bool(_) => Type::Bool, Self::Char(_) => Type::Char, Self::String(_) => Type::String, Self::Array(a)=>a.ty() } }
 }
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -139,7 +177,13 @@ impl Parser {
     fn ty(&mut self) -> Result<Type, Diagnostic> {
         let t = self.next();
         let scalar=match t.kind { Kind::IntTy=>Scalar::Int,Kind::FloatTy=>Scalar::Float,Kind::BoolTy=>Scalar::Bool,Kind::CharTy=>Scalar::Char,Kind::StringTy=>Scalar::String,_=>return Err(Diagnostic::new(t.span,"expected type")) };
-        if self.eat(&Kind::LBracket){self.expect(&Kind::RBracket)?;Ok(Type::Array(scalar))}else{Ok(scalar.ty())}
+        let mut rank=0;
+        while self.eat(&Kind::LBracket){
+            self.expect(&Kind::RBracket)?;
+            rank+=1;
+            if rank>MAX_ARRAY_RANK{return Err(Diagnostic::new(self.current().span,"array nesting limit exceeded"));}
+        }
+        Type::from_rank(scalar,rank).ok_or_else(||Diagnostic::new(self.current().span,"invalid array type"))
     }
     fn statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.current().span.start;

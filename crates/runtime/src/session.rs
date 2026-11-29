@@ -86,7 +86,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
         use Instruction::*;
         // Static per-body maxima are verification facts, not actual global
         // stack usage. Meter each growth before mutating the operand stack.
-        if matches!(&loc.instruction,Push(_)|Load(_)|MakeArray(_,0))&&self.stack.len()>=self.limits.stack{
+        if matches!(&loc.instruction,Push(_)|Load(_)|MakeArray(_,0)|MakeNestedArray(_,0))&&self.stack.len()>=self.limits.stack{
             return Err(err("operand stack limit exceeded"));
         }
         match &loc.instruction{
@@ -114,11 +114,14 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 }
                 self.stack.push(eval::binary(*op,a,b).map_err(err)?);
             }
-            MakeArray(element,n)=>{
+            MakeArray(_,n)|MakeNestedArray(_,n)=>{
+                let element=match &loc.instruction{
+                    MakeArray(s,_)=>s.ty(),MakeNestedArray(t,_)=>*t,_=>unreachable!(),
+                };
                 let start=self.stack.len().checked_sub(*n).filter(|i|*i>=self.stack_base).ok_or_else(||err("array stack underflow"))?;
                 self.metrics.array_alloc_elements=charge(self.metrics.array_alloc_elements,*n,self.limits.array_alloc_elements).ok_or_else(||err("array allocation budget exhausted"))?;
                 self.metrics.work=charge(self.metrics.work,*n,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
-                let array=ogma_bytecode::Array::new(*element,self.stack.split_off(start)).map_err(err)?;
+                let array=ogma_bytecode::Array::from_values(element,self.stack.split_off(start)).map_err(err)?;
                 self.stack.push(Value::Array(array));
             }
             Index=>{
@@ -137,7 +140,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
             Print=>{
                 if self.metrics.output_values>=self.limits.output_values{return Err(err("output limit exceeded"));}
                 let value=self.stack.pop().ok_or_else(||err("stack underflow"))?;
-                let elements=if let Value::Array(a)=&value{a.values().len()}else{0};
+                let elements=if let Value::Array(a)=&value{a.logical_elements()}else{0};
                 let next_elements=charge(self.metrics.output_array_elements,elements,self.limits.output_array_elements).ok_or_else(||err("output array element limit exceeded"))?;
                 let bytes=value.string_bytes();
                 let next_bytes=charge(self.metrics.output_string_bytes,bytes,self.limits.output_bytes).ok_or_else(||err("output byte limit exceeded"))?;

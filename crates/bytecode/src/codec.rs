@@ -3,12 +3,34 @@ use super::{Body, Instruction, Located, Op, Program, Type, Value, VerifyLimits, 
 pub const MAX_MODULE_BYTES:usize=32*1024*1024;
 const MAGIC:&[u8;8]=b"OGMBC\x04\x00\x00";
 const MAPPED_MAGIC:&[u8;8]=b"OGMBC\x05\x00\x00";
+const NESTED_MAGIC:&[u8;8]=b"OGMBC\x06\x00\x00";
+const NESTED_MAPPED_MAGIC:&[u8;8]=b"OGMBC\x07\x00\x00";
 const MAX_NAME:usize=4096;
 fn err(message:&str)->Diagnostic {Diagnostic::new(Span{start:0,end:0},message)}
 fn u32_value(v:usize)->Result<u32,Diagnostic>{u32::try_from(v).map_err(|_|err("module field exceeds u32"))}
 fn put(out:&mut Vec<u8>,v:usize)->Result<(),Diagnostic>{out.extend_from_slice(&u32_value(v)?.to_le_bytes());Ok(())}
-fn type_code(t:Type)->u8 {match t{Type::Int=>1,Type::Float=>2,Type::Bool=>3,Type::Char=>4,Type::String=>5,Type::Array(s)=>16+type_code(s.ty())}}
-fn decode_type(t:u8)->Result<Type,Diagnostic>{match t{1=>Ok(Type::Int),2=>Ok(Type::Float),3=>Ok(Type::Bool),4=>Ok(Type::Char),5=>Ok(Type::String),17..=21=>Ok(Type::Array(decode_type(t-16)?.scalar().ok_or_else(||err("invalid array type"))?)),_=>Err(err("unknown type code"))}}
+fn type_code(t:Type)->u8{
+    let (base,rank)=t.base_rank();
+    use super::Scalar::*;
+    rank*16+match base{Int=>1,Float=>2,Bool=>3,Char=>4,String=>5}
+}
+fn decode_type(t:u8,nested:bool)->Result<Type,Diagnostic>{
+    use super::Scalar::*;
+    let base=match t&15{1=>Int,2=>Float,3=>Bool,4=>Char,5=>String,_=>return Err(err("unknown type code"))};
+    let rank=t>>4;
+    if rank>1&&!nested{return Err(err("nested array type requires newer module version"));}
+    Type::from_rank(base,rank).ok_or_else(||err("unknown type code"))
+}
+fn needs_nested(program:&Program)->bool{
+    let nested=|t:Type|t.base_rank().1>1;
+    program.bodies().iter().any(|b|
+        b.params.iter().copied().any(nested)||b.result.is_some_and(nested)||
+        b.code.iter().any(|loc|match &loc.instruction{
+            Instruction::MakeNestedArray(..)=>true,
+            Instruction::HostCall(sig)=>sig.params.iter().copied().any(nested)||nested(sig.result),
+            _=>false,
+        }))
+}
 fn op_code(o:Op)->u64{match o{Op::Add=>1,Op::Sub=>2,Op::Mul=>3,Op::Div=>4,Op::Rem=>5,Op::Eq=>6,Op::Ne=>7,Op::Lt=>8,Op::Le=>9,Op::Gt=>10,Op::Ge=>11,Op::And=>12,Op::Or=>13,Op::Neg=>14,Op::Not=>15}}
 fn decode_op(o:u64)->Result<Op,Diagnostic>{Ok(match o{1=>Op::Add,2=>Op::Sub,3=>Op::Mul,4=>Op::Div,5=>Op::Rem,6=>Op::Eq,7=>Op::Ne,8=>Op::Lt,9=>Op::Le,10=>Op::Gt,11=>Op::Ge,12=>Op::And,13=>Op::Or,14=>Op::Neg,15=>Op::Not,_=>return Err(err("unknown operator"))})}
 fn encode_instruction(i:Instruction)->Result<(u8,u64),Diagnostic>{
@@ -17,11 +39,11 @@ fn encode_instruction(i:Instruction)->Result<(u8,u64),Diagnostic>{
         Push(Value::Int(v))=>(1,v as u64),Push(Value::Float(v))=>(2,v.to_bits()),Push(Value::Bool(v))=>(3,u64::from(v)),Push(Value::Char(v))=>(4,v as u64),Push(Value::String(v))=>(18,v.len() as u64),
         Load(v)=>(5,v as u64),Store(v)=>(6,v as u64),Promote=>(7,0),Unary(v)=>(8,op_code(v)),Binary(v)=>(9,op_code(v)),
         Jump(v)=>(10,v as u64),JumpFalse(v)=>(11,v as u64),Pop=>(12,0),Print=>(13,0),Call(v)=>(14,v as u64),Return=>(15,0),Trap=>(16,0),Halt=>(17,0),
-        MakeArray(s,n)=>(19,((type_code(s.ty()) as u64)<<32)|u64::from(u32_value(n)?)),Index=>(20,0),Length=>(21,0),HostCall(sig)=>(22,((sig.params.len() as u64)<<32)|sig.name.len() as u64),
+        MakeArray(s,n)=>(19,((type_code(s.ty()) as u64)<<32)|u64::from(u32_value(n)?)),MakeNestedArray(t,n)=>(23,((type_code(t) as u64)<<32)|u64::from(u32_value(n)?)),Index=>(20,0),Length=>(21,0),HostCall(sig)=>(22,((sig.params.len() as u64)<<32)|sig.name.len() as u64),
         Push(Value::Array(_))=>return Err(err("array constants must use MakeArray")),
     })
 }
-fn decode_instruction(tag:u8,v:u64)->Result<Instruction,Diagnostic>{
+fn decode_instruction(tag:u8,v:u64,nested:bool)->Result<Instruction,Diagnostic>{
     use Instruction::*;
     let index=||usize::try_from(v).map_err(|_|err("index exceeds platform size"));
     Ok(match tag{
@@ -30,12 +52,19 @@ fn decode_instruction(tag:u8,v:u64)->Result<Instruction,Diagnostic>{
         5=>Load(index()?),6=>Store(index()?),7 if v==0=>Promote,8=>Unary(decode_op(v)?),9=>Binary(decode_op(v)?),
         10=>Jump(index()?),11=>JumpFalse(index()?),12 if v==0=>Pop,13 if v==0=>Print,14=>Call(index()?),15 if v==0=>Return,16 if v==0=>Trap,17 if v==0=>Halt,
         19=>{
-            let ty=u8::try_from(v>>32).ok().and_then(|t|decode_type(t).ok()).and_then(Type::scalar).ok_or_else(||err("invalid array element type"))?;
+            let ty=u8::try_from(v>>32).ok().and_then(|t|decode_type(t,nested).ok()).and_then(Type::scalar).ok_or_else(||err("invalid array element type"))?;
             let n=(v as u32) as usize;
             if n>super::MAX_ARRAY_ELEMENTS{return Err(err("array length limit exceeded"));}
             MakeArray(ty,n)
         }
         20 if v==0=>Index,21 if v==0=>Length,
+        23 if nested=>{
+            let ty=u8::try_from(v>>32).ok().and_then(|t|decode_type(t,true).ok())
+                .filter(|t|t.array_element().is_some()&&Type::array_of(*t).is_some()).ok_or_else(||err("invalid nested array type"))?;
+            let n=(v as u32) as usize;
+            if n>super::MAX_ARRAY_ELEMENTS{return Err(err("array length limit exceeded"));}
+            MakeNestedArray(ty,n)
+        }
         _=>return Err(err("unknown opcode or invalid operand")),
     })
 }
@@ -52,7 +81,9 @@ pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
         if size>MAX_MODULE_BYTES{return Err(err("module size limit exceeded"));}
     }
     let mut out=Vec::with_capacity(size);
-    out.extend_from_slice(if map.is_some(){MAPPED_MAGIC}else{MAGIC});put(&mut out,program.bodies().len())?;
+    out.extend_from_slice(match(needs_nested(program),map.is_some()){
+        (false,false)=>MAGIC,(false,true)=>MAPPED_MAGIC,(true,false)=>NESTED_MAGIC,(true,true)=>NESTED_MAPPED_MAGIC,
+    });put(&mut out,program.bodies().len())?;
     for body in program.bodies(){
         put(&mut out,body.name.len())?;out.extend_from_slice(body.name.as_bytes());
         put(&mut out,body.params.len())?;out.extend(body.params.iter().copied().map(type_code));
@@ -82,8 +113,9 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
     if bytes.len()>MAX_MODULE_BYTES{return Err(err("module size limit exceeded"));}
     let mut r=Reader{bytes,pos:0};
     let magic=r.take(8)?;
-    let mapped=magic==MAPPED_MAGIC;
-    if !mapped&&magic!=MAGIC{return Err(err("invalid module magic or version"));}
+    let mapped=magic==MAPPED_MAGIC||magic==NESTED_MAPPED_MAGIC;
+    let nested=magic==NESTED_MAGIC||magic==NESTED_MAPPED_MAGIC;
+    if !mapped&&!nested&&magic!=MAGIC{return Err(err("invalid module magic or version"));}
     let count=r.u32()?;
     if !(1..=4096).contains(&count){return Err(err("invalid body count"));}
     let mut bodies=Vec::with_capacity(count);
@@ -94,8 +126,8 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
         let n=r.u32()?;if n>MAX_NAME{return Err(err("name limit exceeded"));}
         let name=std::str::from_utf8(r.take(n)?).map_err(|_|err("invalid UTF-8 name"))?.to_owned();
         let n=r.u32()?;if n>128{return Err(err("parameter limit exceeded"));}
-        let params=r.take(n)?.iter().map(|t|decode_type(*t)).collect::<Result<Vec<_>,_>>()?;
-        let result=match r.byte()?{0=>None,t=>Some(decode_type(t)?)};
+        let params=r.take(n)?.iter().map(|t|decode_type(*t,nested)).collect::<Result<Vec<_>,_>>()?;
+        let result=match r.byte()?{0=>None,t=>Some(decode_type(t,nested)?)};
         let slots=r.u32()?;if slots>limits.slots{return Err(err("slot limit exceeded"));}
         let n=r.u32()?;
         total=total.checked_add(n).ok_or_else(||err("instruction count overflow"))?;
@@ -116,12 +148,12 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
                 if len==0||len>256||count>128{return Err(err("invalid host signature size"));}
                 host_bytes=host_bytes.checked_add(len+count+1).filter(|n|*n<=8*1024*1024).ok_or_else(||err("host signature budget exceeded"))?;
                 let name=std::str::from_utf8(r.take(len)?).map_err(|_|err("invalid host name"))?.to_owned();
-                let params=r.take(count)?.iter().map(|t|decode_type(*t)).collect::<Result<Vec<_>,_>>()?;
-                let result=decode_type(r.byte()?)?;
+                let params=r.take(count)?.iter().map(|t|decode_type(*t,nested)).collect::<Result<Vec<_>,_>>()?;
+                let result=decode_type(r.byte()?,nested)?;
                 let sig=super::HostSignature{name,params,result};
                 if !sig.valid(){return Err(err("invalid host signature"));}
                 Instruction::HostCall(std::sync::Arc::new(sig))
-            }else{decode_instruction(tag,payload)?};
+            }else{decode_instruction(tag,payload,nested)?};
             code.push(Located{instruction,span:Span{start,end}});
         }
         bodies.push(Body{name,params,result,code,slots});

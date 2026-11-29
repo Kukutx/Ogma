@@ -51,7 +51,7 @@ pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
     }
     Program::module(bodies,VerifyLimits::default())
 }
-struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type,bool)>>, slots:usize, free_slots:[Vec<usize>;10], signatures:&'a HashMap<String,Signature>, result:Option<Type>, loops:Vec<LoopEdges> }
+struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type,bool)>>, slots:usize, free_slots:[Vec<usize>;5*(ogma_syntax::parser::MAX_ARRAY_RANK as usize+1)], signatures:&'a HashMap<String,Signature>, result:Option<Type>, loops:Vec<LoopEdges> }
 #[derive(Default)]
 struct LoopEdges{breaks:Vec<usize>,continues:Vec<usize>}
 impl<'a> Compiler<'a> {
@@ -62,11 +62,8 @@ impl<'a> Compiler<'a> {
     // Recycle only slots of that exact type, after lexical ownership ends.
     fn slot_class(ty:Type)->usize{
         use ogma_syntax::parser::Scalar;
-        match ty{
-            Type::Int=>0,Type::Float=>1,Type::Bool=>2,Type::Char=>3,Type::String=>4,
-            Type::Array(Scalar::Int)=>5,Type::Array(Scalar::Float)=>6,Type::Array(Scalar::Bool)=>7,
-            Type::Array(Scalar::Char)=>8,Type::Array(Scalar::String)=>9,
-        }
+        let (base,rank)=ty.base_rank();
+        rank as usize*5+match base{Scalar::Int=>0,Scalar::Float=>1,Scalar::Bool=>2,Scalar::Char=>3,Scalar::String=>4}
     }
     fn allocate_slot(&mut self,ty:Type)->usize{
         if let Some(slot)=self.free_slots[Self::slot_class(ty)].pop(){return slot;}
@@ -121,9 +118,11 @@ impl<'a> Compiler<'a> {
                 if self.scopes.last().unwrap().contains_key(name) { return Err(Diagnostic::new(s.span, format!("duplicate variable {name}"))); }
                 let actual = if let Some(e) = init { self.expr(e)? } else {
                     let ty = ty.ok_or_else(|| Diagnostic::new(s.span, "let requires an initializer"))?;
-                    if let Type::Array(element)=ty{self.emit(MakeArray(element,0),s.span);}
+                    if let Some(element)=ty.array_element(){
+                        self.emit(match element.scalar(){Some(s)=>MakeArray(s,0),None=>MakeNestedArray(element,0)},s.span);
+                    }
                     else{
-                        let v=match ty{Type::Int=>Value::Int(0),Type::Float=>Value::Float(0.0),Type::Bool=>Value::Bool(false),Type::Char=>Value::Char('\0'),Type::String=>Value::String("".into()),Type::Array(_)=>unreachable!()};
+                        let v=match ty{Type::Int=>Value::Int(0),Type::Float=>Value::Float(0.0),Type::Bool=>Value::Bool(false),Type::Char=>Value::Char('\0'),Type::String=>Value::String("".into()),Type::Array(_)|Type::NestedArray(..)=>unreachable!()};
                         self.emit(Push(v),s.span);
                     }
                     ty
@@ -290,20 +289,21 @@ impl<'a> Compiler<'a> {
             ExprKind::Array(values)=>{
                 let mut element=None;
                 for item in values{
-                    let scalar=self.expr(item)?.scalar().ok_or_else(||Diagnostic::new(item.span,"nested arrays are not supported"))?;
-                    if element.is_some_and(|s|s!=scalar){return Err(Diagnostic::new(item.span,"array elements must have one type"));}
-                    element=Some(scalar);
+                    let ty=self.expr(item)?;
+                    if element.is_some_and(|s|s!=ty){return Err(Diagnostic::new(item.span,"array elements must have one type"));}
+                    element=Some(ty);
                 }
                 let element=element.ok_or_else(||Diagnostic::new(e.span,"empty array literal"))?;
-                self.emit(MakeArray(element,values.len()),e.span);Type::Array(element)
+                let ty=Type::array_of(element).ok_or_else(||Diagnostic::new(e.span,"array nesting limit exceeded"))?;
+                self.emit(match element.scalar(){Some(s)=>MakeArray(s,values.len()),None=>MakeNestedArray(element,values.len())},e.span);ty
             }
             ExprKind::Index(array,index)=>{
-                let Type::Array(element)=self.expr(array)? else{return Err(Diagnostic::new(array.span,"index requires array"));};
+                let element=self.expr(array)?.array_element().ok_or_else(||Diagnostic::new(array.span,"index requires array"))?;
                 if self.expr(index)?!=Type::Int{return Err(Diagnostic::new(index.span,"array index must be int"));}
-                self.emit(Index,e.span);element.ty()
+                self.emit(Index,e.span);element
             }
             ExprKind::Length(array)=>{
-                if !matches!(self.expr(array)?,Type::Array(_)){return Err(Diagnostic::new(array.span,"len requires array"));}
+                if self.expr(array)?.array_element().is_none(){return Err(Diagnostic::new(array.span,"len requires array"));}
                 self.emit(Length,e.span);Type::Int
             }
             ExprKind::Call(name,args) => {

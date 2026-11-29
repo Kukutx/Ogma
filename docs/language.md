@@ -16,7 +16,7 @@ print(sum(values))
 ```
 
 - Bindings are immutable unless declared with `let mut`. Parameters and range variables are immutable; lexical shadowing is permitted in inner blocks.
-- Types are `int` (signed 64-bit), `float` (64-bit), `bool`, `char`, `string`, and homogeneous scalar arrays `T[]`. An explicit typed declaration without a value is zero/empty initialized.
+- Types are `int` (signed 64-bit), `float` (64-bit), `bool`, `char`, `string`, and homogeneous immutable arrays `T[]`, including nested arrays up to rank eight (`int[][]` etc.). An explicit typed declaration without a value is zero/empty initialized.
 - Statements end at a semicolon, a qualifying newline, a closing brace or EOF. Parentheses and brackets suppress newline insertion. Operators and a following block opener continue a line.
 - Ranges use `start..end` with an exclusive upper bound. Both bounds are evaluated once, before the iterator binding is introduced. Empty or reversed ranges execute no iterations.
 - `loop`, `while`, `for`, `break`, `continue`, `if / else if / else` are supported.

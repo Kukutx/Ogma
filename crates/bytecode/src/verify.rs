@@ -72,13 +72,18 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                     for _ in 0..*n{if pop(&mut state)?!=element.ty(){return Err(err("array element type mismatch"));}}
                     state.stack.push(Type::Array(*element));
                 }
+                MakeNestedArray(element,n)=>{
+                    charge(work,*n,loc)?;
+                    for _ in 0..*n{if pop(&mut state)?!=*element{return Err(err("array element type mismatch"));}}
+                    state.stack.push(Type::array_of(*element).ok_or_else(||err("invalid nested array type"))?);
+                }
                 Index=>{
                     if pop(&mut state)?!=Type::Int{return Err(err("array index must be int"));}
-                    let Type::Array(element)=pop(&mut state)? else{return Err(err("index requires array"));};
-                    state.stack.push(element.ty());
+                    let element=pop(&mut state)?.array_element().ok_or_else(||err("index requires array"))?;
+                    state.stack.push(element);
                 }
                 Length=>{
-                    if !matches!(pop(&mut state)?,Type::Array(_)){return Err(err("len requires array"));}
+                    if pop(&mut state)?.array_element().is_none(){return Err(err("len requires array"));}
                     state.stack.push(Type::Int);
                 }
                 Jump(_)=>{break;}

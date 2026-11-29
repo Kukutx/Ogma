@@ -128,7 +128,7 @@ fn arrays_functions_and_roundtrip(){
 #[test]
 fn array_bounds_types_and_budgets(){
     use ogma::vm::{Limits,execute_with_limits};
-    for src in ["let x=[];","let x=[1,true];","let x=[[1]];","print([1][true]);","print(len(1));","print([1]==[1]);","fn f(x: int[]) -> int {return len(x);} print(f([true]));"]{assert!(compile(src).is_err(),"{src}");}
+    for src in ["let x=[];","let x=[1,true];","let x=[[1],[true]];","print([1][true]);","print(len(1));","print([1]==[1]);","fn f(x: int[]) -> int {return len(x);} print(f([true]));"]{assert!(compile(src).is_err(),"{src}");}
     for src in ["print([1][-1]);","print([1][1]);","let x: int[]; print(x[0]);"]{assert!(run(src,100).unwrap_err().message.contains("out of bounds"));}
     let p=compile("while true {let x=[1,2];}").unwrap();assert!(execute_with_limits(&p,Limits{array_alloc_elements:3,..Default::default()}).unwrap_err().message.contains("allocation budget"));
     let p=compile("print([1,2]);print([3,4]);").unwrap();assert!(execute_with_limits(&p,Limits{output_array_elements:3,..Default::default()}).unwrap_err().message.contains("output array element"));
@@ -522,4 +522,39 @@ fn opt_in_tail_calls_reuse_frames_without_weakening_non_tail_limits(){
     let mut session=Session::new(&p,Limits{fuel:50,..limits},&mut out,&mut host).unwrap().with_tail_calls();
     assert!(session.run_slice(100).unwrap_err().message.contains("instruction budget"));
     assert!(session.metrics().tail_calls>0);
+}
+
+#[test]
+fn nested_arrays_preserve_exact_types_and_bound_logical_expansion(){
+    use ogma::{bytecode::{codec,VerifyLimits,Array,Type,Scalar,MAX_ARRAY_RANK,MAX_LOGICAL_ARRAY_ELEMENTS},vm::{self,Limits}};
+    let source="fn first(a:int[][])->int = a[0][0]; let a=[[1,2],[3]]; print(first(a));print(len(a));print(len(a[1]));let empty:int[][];print(len(empty));";
+    let p=compile(source).unwrap();
+    let q=ogma::optimizer::optimize_default(&p,VerifyLimits::default()).unwrap();
+    let expected=vec![Value::Int(1),Value::Int(2),Value::Int(1),Value::Int(0)];
+    for p in [&p,&q]{
+        let bytes=codec::encode(p).unwrap();assert_eq!(bytes[5],6);
+        let q=codec::decode(&bytes,VerifyLimits::default()).unwrap();
+        assert_eq!(codec::encode(&q).unwrap(),bytes);
+        assert_eq!(vm::execute(&q,1000).unwrap().output,expected);
+        let mut old=bytes;old[5]=4;assert!(codec::decode(&old,VerifyLimits::default()).is_err());
+    }
+    let p=ogma::compile_named("nested.ogm",source).unwrap();
+    let bytes=codec::encode(&p).unwrap();assert_eq!(bytes[5],7);
+    assert!(codec::decode(&bytes,VerifyLimits::default()).unwrap().source_map().is_some());
+    assert!(compile("let a:int[][]=[1];").is_err());
+    assert!(compile("let a:int[][][][][][][][][];").is_err());
+    assert!(Type::from_rank(Scalar::Int,MAX_ARRAY_RANK+1).is_none());
+    let p=compile("let a=[1,2]; print([a,a]);").unwrap();
+    assert!(vm::execute_with_limits(&p,Limits{output_array_elements:5,..Default::default()}).unwrap_err().message.contains("output array element"));
+    let v=vm::execute_with_limits(&p,Limits{output_array_elements:6,..Default::default()}).unwrap().output.pop().unwrap();
+    let Value::Array(v)=v else{panic!("expected array")};
+    assert_eq!(v.logical_elements(),6);
+    assert_eq!(v.element_type(),Type::Array(Scalar::Int));
+    let leaf=Value::Array(Array::new(Scalar::Int,vec![Value::Int(1);1024]).unwrap());
+    // Each repeated Arc is counted in the logical expansion.
+    assert!(1024*(1024+1)>MAX_LOGICAL_ARRAY_ELEMENTS);
+    assert!(Array::from_values(leaf.ty(),vec![leaf;1024]).unwrap_err().contains("logical array size"));
+    let p=compile("let a=[[\"abc\"],[\"é\"]];print(a);").unwrap();
+    assert!(vm::execute_with_limits(&p,Limits{output_bytes:4,..Default::default()}).unwrap_err().message.contains("output byte"));
+    assert!(vm::execute_with_limits(&p,Limits{output_bytes:5,..Default::default()}).is_ok());
 }

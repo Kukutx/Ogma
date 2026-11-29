@@ -4,9 +4,9 @@ pub mod types;
 pub mod cfg;
 mod verify;
 use ogma_diagnostics::{Diagnostic, Span, source_map::SourceMap};
-pub use ogma_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS};
+pub use ogma_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS, MAX_ARRAY_RANK, MAX_LOGICAL_ARRAY_ELEMENTS};
 #[derive(Debug, Clone)]
-pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), Index, Length, HostCall(std::sync::Arc<HostSignature>) }
+pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), MakeNestedArray(Type,usize), Index, Length, HostCall(std::sync::Arc<HostSignature>) }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct HostSignature{pub name:String,pub params:Vec<Type>,pub result:Type}
 impl HostSignature{
@@ -89,7 +89,8 @@ impl Program {
                 Return if body.result.is_none() => return Err(Diagnostic::new(loc.span, "return in entry body")),
                 Halt if body.result.is_some() => return Err(Diagnostic::new(loc.span, "halt in function")),
                 Push(Value::Array(_))=>return Err(Diagnostic::new(loc.span,"array constants must use MakeArray")),
-                MakeArray(_,n) if n>MAX_ARRAY_ELEMENTS=>return Err(Diagnostic::new(loc.span,"array length limit exceeded")),
+                MakeArray(_,n)|MakeNestedArray(_,n) if n>MAX_ARRAY_ELEMENTS=>return Err(Diagnostic::new(loc.span,"array length limit exceeded")),
+                MakeNestedArray(t,_) if t.array_element().is_none()||Type::array_of(t).is_none()=>return Err(Diagnostic::new(loc.span,"invalid nested array type")),
                 Push(Value::Float(x)) if !x.is_finite() => return Err(Diagnostic::new(loc.span, "non-finite constant")),
                 Unary(op) if !matches!(op, Op::Neg | Op::Not) => return Err(Diagnostic::new(loc.span, "invalid unary opcode")),
                 Binary(op) if matches!(op, Op::Neg | Op::Not | Op::And | Op::Or) => return Err(Diagnostic::new(loc.span, "invalid binary opcode")),

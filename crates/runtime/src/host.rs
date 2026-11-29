@@ -35,9 +35,9 @@ pub(crate) fn cost(value:&Value)->Result<(usize,usize),&'static str>{
         Value::Float(x) if !x.is_finite()=>Err("non-finite host result"),
         Value::String(s) if s.len()>MAX_STRING_BYTES=>Err("host string too large"),
         Value::String(s)=>Ok((s.len(),0)),
-        // Array construction validates all scalar elements and caches the
+        // Array construction validates elements and caches the
         // logical byte total. The immutable backing cannot invalidate it.
-        Value::Array(a)=>Ok((a.string_bytes(),a.values().len())),
+        Value::Array(a)=>Ok((a.string_bytes(),a.logical_elements())),
         _=>Ok((0,0)),
     }
 }
