@@ -11,7 +11,7 @@ pub trait ModuleResolver {
 #[derive(Debug,Clone,Copy)]
 pub struct Limits{pub modules:usize,pub total_source_bytes:usize,pub depth:usize}
 impl Default for Limits{fn default()->Self{Self{modules:128,total_source_bytes:4*MAX_SOURCE_BYTES,depth:32}}}
-struct Unit{ast:Vec<Stmt>,imports:BTreeSet<String>,functions:BTreeSet<String>}
+struct Unit{ast:Vec<Stmt>,imports:BTreeSet<String>,functions:BTreeSet<String>,height:usize}
 fn error(span:Span,module:&str,message:impl std::fmt::Display)->Diagnostic{Diagnostic::new(span,format!("module {module}: {message}"))}
 fn valid_name(s:&str)->bool{
     let mut b=s.bytes();
@@ -36,24 +36,30 @@ fn parse_unit(name:&str,source:&str,library:bool)->Result<Unit,Diagnostic>{
         }
     }
     ast.retain(|s|!matches!(s.kind,StmtKind::Import(_)));
-    Ok(Unit{ast,imports,functions})
+    Ok(Unit{ast,imports,functions,height:1})
 }
 struct Loader<'a,R:?Sized>{resolver:&'a mut R,limits:Limits,units:BTreeMap<String,Unit>,active:BTreeSet<String>,bytes:usize}
 impl<R:ModuleResolver+?Sized> Loader<'_,R>{
-    fn visit(&mut self,name:&str,depth:usize)->Result<(),Diagnostic>{
+    fn visit(&mut self,name:&str,depth:usize)->Result<usize,Diagnostic>{
         let span=Span{start:0,end:0};
         if self.active.contains(name){return Err(error(span,name,"cyclic import"));}
-        if self.units.contains_key(name){return Ok(());}
-        if depth>self.limits.depth.min(128)||self.units.len()+self.active.len()>=self.limits.modules.min(4096){
+        let max_depth=self.limits.depth.min(128);
+        if depth>max_depth{return Err(error(span,name,"module count or depth limit exceeded"));}
+        if let Some(unit)=self.units.get(name){
+            // A cached module may be reached through a longer import path.
+            if unit.height>max_depth-depth+1{return Err(error(span,name,"module count or depth limit exceeded"));}
+            return Ok(unit.height);
+        }
+        if self.units.len()+self.active.len()>=self.limits.modules.min(4096){
             return Err(error(span,name,"module count or depth limit exceeded"));
         }
         let source=self.resolver.load(name).map_err(|e|error(span,name,e))?;
         self.bytes=self.bytes.checked_add(source.len()).ok_or_else(||error(span,name,"source size overflow"))?;
         if self.bytes>self.limits.total_source_bytes{return Err(error(span,name,"aggregate source limit exceeded"));}
-        let unit=parse_unit(name,&source,true)?;
+        let mut unit=parse_unit(name,&source,true)?;
         self.active.insert(name.to_owned());
-        for dep in &unit.imports{self.visit(dep,depth+1)?;}
-        self.active.remove(name);self.units.insert(name.to_owned(),unit);Ok(())
+        for dep in &unit.imports{unit.height=unit.height.max(1+self.visit(dep,depth+1)?);}
+        self.active.remove(name);let height=unit.height;self.units.insert(name.to_owned(),unit);Ok(height)
     }
 }
 /// Links imported function namespaces at AST level, then invokes the normal typed compiler.
@@ -136,6 +142,18 @@ mod tests{
         assert_eq!(vm::execute(&p,1000).unwrap().output,vec![Value::Int(7),Value::Int(4),Value::Int(100)]);
         let p2=compile("import math; import helper; fn inc(n: int) -> int {return 100;} print(math.twice(3)); print(helper.inc(3)); print(inc(3));",&mut r,Limits::default()).unwrap();
         assert_eq!(bytecode::codec::encode(&p).unwrap(),bytecode::codec::encode(&p2).unwrap());
+    }
+    #[test]fn cached_imports_still_count_toward_longest_path(){
+        let mut r=resolver(&[("a","import c;"),("b","import a;"),("c","fn f() -> int = 1")]);
+        let limit=Limits{depth:2,..Limits::default()};
+        let err=compile("import a; import b;",&mut r,limit).err().expect("depth limit");
+        assert!(err.message.contains("depth limit"),"{}",err.message);
+        let mut r=resolver(&[("a","import c;"),("b","import a;"),("c","fn f() -> int = 1")]);
+        assert!(compile("import a; import b;",&mut r,Limits{depth:3,..Limits::default()}).is_ok());
+        assert_eq!(r.1,3);
+        // Direct cache hits must also reject depth beyond the limit.
+        let mut r=resolver(&[("a",""),("b","import a;")]);
+        assert!(compile("import a; import b;",&mut r,Limits{depth:1,..Limits::default()}).is_err());
     }
     #[test]fn rejects_cycles_missing_and_unauthorized_calls(){
         let mut r=resolver(&[("a","import b;"),("b","import a;"),("lib","fn f() -> int {return 1;}"),("bad","print(1);")]);
