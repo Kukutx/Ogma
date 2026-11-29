@@ -1,7 +1,7 @@
 //! Versioned little-endian module encoding. Decoding always re-verifies bytecode.
 use super::{Body, Instruction, Located, Op, Program, Type, Value, VerifyLimits, Diagnostic, Span, Backend};
 pub const MAX_MODULE_BYTES:usize=32*1024*1024;
-const MAGIC:&[u8;8]=b"PYCBC\x03\x00\x00";
+const MAGIC:&[u8;8]=b"PYCBC\x04\x00\x00";
 const MAX_NAME:usize=4096;
 fn err(message:&str)->Diagnostic {Diagnostic::new(Span{start:0,end:0},message)}
 fn u32_value(v:usize)->Result<u32,Diagnostic>{u32::try_from(v).map_err(|_|err("module field exceeds u32"))}
@@ -16,7 +16,7 @@ fn encode_instruction(i:Instruction)->Result<(u8,u64),Diagnostic>{
         Push(Value::Int(v))=>(1,v as u64),Push(Value::Float(v))=>(2,v.to_bits()),Push(Value::Bool(v))=>(3,u64::from(v)),Push(Value::Char(v))=>(4,v as u64),Push(Value::String(v))=>(18,v.len() as u64),
         Load(v)=>(5,v as u64),Store(v)=>(6,v as u64),Promote=>(7,0),Unary(v)=>(8,op_code(v)),Binary(v)=>(9,op_code(v)),
         Jump(v)=>(10,v as u64),JumpFalse(v)=>(11,v as u64),Pop=>(12,0),Print=>(13,0),Call(v)=>(14,v as u64),Return=>(15,0),Trap=>(16,0),Halt=>(17,0),
-        MakeArray(s,n)=>(19,((type_code(s.ty()) as u64)<<32)|u64::from(u32_value(n)?)),Index=>(20,0),Length=>(21,0),
+        MakeArray(s,n)=>(19,((type_code(s.ty()) as u64)<<32)|u64::from(u32_value(n)?)),Index=>(20,0),Length=>(21,0),HostCall(sig)=>(22,((sig.params.len() as u64)<<32)|sig.name.len() as u64),
         Push(Value::Array(_))=>return Err(err("array constants must use MakeArray")),
     })
 }
@@ -44,6 +44,7 @@ pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
         if body.name.len()>MAX_NAME || body.params.len()>128{return Err(err("module metadata exceeds limit"));}
         size=size.checked_add(17).and_then(|n|n.checked_add(body.name.len())).and_then(|n|n.checked_add(body.params.len())).and_then(|n|n.checked_add(body.code.len().checked_mul(17)?)).ok_or_else(||err("module size overflow"))?;
         for loc in &body.code {
+            if let Instruction::HostCall(sig)=&loc.instruction{size=size.checked_add(sig.name.len()+sig.params.len()+1).ok_or_else(||err("module size overflow"))?;}
             if let Instruction::Push(Value::String(s))=&loc.instruction {size=size.checked_add(s.len()).ok_or_else(||err("module size overflow"))?;}
         }
         if size>MAX_MODULE_BYTES{return Err(err("module size limit exceeded"));}
@@ -59,6 +60,7 @@ pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
             let (tag,v)=encode_instruction(loc.instruction.clone())?;
             out.push(tag);out.extend_from_slice(&v.to_le_bytes());put(&mut out,loc.span.start)?;put(&mut out,loc.span.end)?;
             if let Instruction::Push(Value::String(s))=&loc.instruction{out.extend_from_slice(s.as_bytes());}
+            if let Instruction::HostCall(sig)=&loc.instruction{out.extend_from_slice(sig.name.as_bytes());out.extend(sig.params.iter().copied().map(type_code));out.push(type_code(sig.result));}
         }
     }
     Ok(out)
@@ -82,6 +84,7 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
     let mut bodies=Vec::with_capacity(count);
     let mut total=0usize;
     let mut string_bytes=0usize;
+    let mut host_bytes=0usize;
     for _ in 0..count{
         let n=r.u32()?;if n>MAX_NAME{return Err(err("name limit exceeded"));}
         let name=std::str::from_utf8(r.take(n)?).map_err(|_|err("invalid UTF-8 name"))?.to_owned();
@@ -103,6 +106,16 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
                 if len>super::MAX_STRING_BYTES || string_bytes>8*1024*1024{return Err(err("string constant limit exceeded"));}
                 let s=std::str::from_utf8(r.take(len)?).map_err(|_|err("invalid UTF-8 string"))?;
                 Instruction::Push(Value::String(s.into()))
+            }else if tag==22{
+                let len=(payload as u32) as usize;let count=(payload>>32) as usize;
+                if len==0||len>256||count>128{return Err(err("invalid host signature size"));}
+                host_bytes=host_bytes.checked_add(len+count+1).filter(|n|*n<=8*1024*1024).ok_or_else(||err("host signature budget exceeded"))?;
+                let name=std::str::from_utf8(r.take(len)?).map_err(|_|err("invalid host name"))?.to_owned();
+                let params=r.take(count)?.iter().map(|t|decode_type(*t)).collect::<Result<Vec<_>,_>>()?;
+                let result=decode_type(r.byte()?)?;
+                let sig=super::HostSignature{name,params,result};
+                if !sig.valid(){return Err(err("invalid host signature"));}
+                Instruction::HostCall(std::sync::Arc::new(sig))
             }else{decode_instruction(tag,payload)?};
             code.push(Located{instruction,span:Span{start,end}});
         }

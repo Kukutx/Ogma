@@ -46,7 +46,7 @@ pub struct Stmt { pub kind: StmtKind, pub span: Span }
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Declare(Option<Type>, String, Option<Expr>), Assign(String, Expr), Print(Expr), Expr(Expr),
-    Function(String, Vec<(String, Type)>, Type, Box<Stmt>), Return(Expr), Import(String),
+    Function(String, Vec<(String, Type)>, Type, Box<Stmt>), Return(Expr), Import(String), External(String,Vec<(String,Type)>,Type),
     Block(Vec<Stmt>), If(Expr, Box<Stmt>, Option<Box<Stmt>>), While(Expr, Box<Stmt>),
 }
 pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
@@ -100,8 +100,9 @@ impl Parser {
         if self.at(&Kind::LBrace) { return self.block(); }
         let kind = match self.current().kind.clone() {
             Kind::Import => { self.next(); StmtKind::Import(self.name()?) }
-            Kind::Fn => {
-                self.next(); let name = self.name()?; self.expect(&Kind::LParen)?;
+            Kind::Fn | Kind::Extern => {
+                let external=self.eat(&Kind::Extern);
+                self.expect(&Kind::Fn)?; let name = self.name()?; self.expect(&Kind::LParen)?;
                 let mut params = Vec::new();
                 if !self.at(&Kind::RParen) {
                     loop {
@@ -112,7 +113,12 @@ impl Parser {
                     }
                 }
                 self.expect(&Kind::RParen)?; self.expect(&Kind::Arrow)?;
-                let result = self.ty()?; let body = Box::new(self.block()?);
+                let result=self.ty()?;
+                if external{
+                    let end=self.expect(&Kind::Semi)?.span.end;
+                    return Ok(Stmt{span:Span{start,end},kind:StmtKind::External(name,params,result)});
+                }
+                let body = Box::new(self.block()?);
                 return Ok(Stmt { span: Span { start, end: body.span.end }, kind: StmtKind::Function(name, params, result, body) });
             }
             Kind::Return => { self.next(); StmtKind::Return(self.expr(0)?) }

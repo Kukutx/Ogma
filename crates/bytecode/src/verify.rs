@@ -79,6 +79,13 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                     successors=[Some(*t),Some(pc+1)];break;
                 }
                 Pop|Print=>{pop(&mut state)?;}
+                HostCall(sig)=>{
+                    charge(work,sig.params.len(),loc)?;
+                    for ty in sig.params.iter().rev(){
+                        if pop(&mut state)?!=*ty{return Err(err("host argument type mismatch"));}
+                    }
+                    state.stack.push(sig.result);
+                }
                 Call(i)=>{
                     let callee=&bodies[*i];
                     charge(work,callee.params.len(),loc)?;

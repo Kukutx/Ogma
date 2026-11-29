@@ -1,11 +1,12 @@
+pub mod host;
 use pyc_diagnostics::{Diagnostic, Span};
 use pyc_bytecode::{Instruction, Program, Value, eval};
 
 #[derive(Debug, PartialEq)]
 pub struct Outcome { pub output: Vec<Value>, pub steps: u64 }
 #[derive(Debug, Clone, Copy)]
-pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize, pub string_alloc_bytes: usize, pub output_bytes: usize, pub array_alloc_elements:usize, pub output_array_elements:usize }
-impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128, string_alloc_bytes: 8*1024*1024, output_bytes: 8*1024*1024, array_alloc_elements:262_144, output_array_elements:262_144 } } }
+pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize, pub string_alloc_bytes: usize, pub output_bytes: usize, pub array_alloc_elements:usize, pub output_array_elements:usize, pub host_calls:usize }
+impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128, string_alloc_bytes: 8*1024*1024, output_bytes: 8*1024*1024, array_alloc_elements:262_144, output_array_elements:262_144, host_calls:1024 } } }
 pub fn execute(program: &Program, fuel: u64) -> Result<Outcome, Diagnostic> {
     execute_with_limits(program, Limits { fuel, ..Limits::default() })
 }
@@ -24,6 +25,11 @@ impl OutputSink for Vec<Value>{
 /// Runs with the same limits as the collecting API, but delegates output to the host.
 /// A sink may have side effects even if execution later fails.
 pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut S)->Result<u64,Diagnostic>{
+    execute_with_host(program,limits,sink,&mut host::Deny)
+}
+/// Host callbacks are trusted code. They may perform side effects, block, or
+/// allocate outside VM budgets; the embedder must enforce external isolation.
+pub fn execute_with_host<S:OutputSink+?Sized,H:host::Host+?Sized>(program:&Program,limits:Limits,sink:&mut S,host:&mut H)->Result<u64,Diagnostic>{
     if program.slot_count() > limits.slots || program.max_stack() > limits.stack { return Err(Diagnostic::new(Span { start: 0, end: 0 }, "runtime memory limits exceeded")); }
     struct Frame { body: usize, pc: usize, slots: Vec<Option<Value>>, base: usize }
     let mut frames: Vec<Frame> = Vec::new();
@@ -39,6 +45,7 @@ pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut 
     let mut string_alloc=0usize;
     let mut output_bytes=0usize;
     let mut steps = 0;
+    let mut host_calls=0usize;
     loop {
         let loc = program.bodies()[body].code.get(pc).ok_or_else(|| Diagnostic::new(Span { start: 0, end: 0 }, "instruction pointer out of range"))?;
         let err = |s: &str| Diagnostic::new(loc.span, s);
@@ -91,6 +98,18 @@ pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut 
                 output_bytes=output_bytes.checked_add(value.string_bytes()).filter(|n|*n<=limits.output_bytes).ok_or_else(||err("output byte limit exceeded"))?;
                 sink.emit(value).map_err(|message|Diagnostic::new(loc.span,format!("host output: {message}")))?;
                 output_count+=1;
+            }
+            HostCall(sig)=>{
+                if host_calls>=limits.host_calls{return Err(err("host call limit exceeded"));}
+                let start=stack.len().checked_sub(sig.params.len()).filter(|i|*i>=base).ok_or_else(||err("host argument stack underflow"))?;
+                if stack[start..].iter().zip(&sig.params).any(|(v,t)|v.ty()!=*t){return Err(err("host argument type mismatch"));}
+                host_calls+=1;
+                let value=host.call(&sig,&stack[start..]).map_err(|message|Diagnostic::new(loc.span,format!("host call: {message}")))?;
+                if value.ty()!=sig.result{return Err(err("host return type mismatch"));}
+                let (bytes,elements)=host::cost(&value).map_err(err)?;
+                string_alloc=string_alloc.checked_add(bytes).filter(|n|*n<=limits.string_alloc_bytes).ok_or_else(||err("string allocation budget exhausted"))?;
+                array_alloc=array_alloc.checked_add(elements).filter(|n|*n<=limits.array_alloc_elements).ok_or_else(||err("array allocation budget exhausted"))?;
+                stack.truncate(start);stack.push(value);
             }
             Call(target) => {
                 let callee=&program.bodies()[target];

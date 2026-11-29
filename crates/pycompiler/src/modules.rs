@@ -28,7 +28,7 @@ fn parse_unit(name:&str,source:&str,library:bool)->Result<Unit,Diagnostic>{
             StmtKind::Import(n)=>{
                 if !valid_name(n)||!imports.insert(n.clone()){return Err(error(s.span,name,"invalid or duplicate import"));}
             }
-            StmtKind::Function(n,..)=>{
+            StmtKind::Function(n,..)|StmtKind::External(n,..)=>{
                 if !functions.insert(n.clone()){return Err(error(s.span,name,"duplicate function"));}
             }
             _ if library=>return Err(error(s.span,name,"library modules may contain only imports and functions")),
@@ -76,6 +76,8 @@ fn rewrite_unit(name:&str,unit:&mut Unit,exports:&BTreeMap<String,BTreeSet<Strin
         if let StmtKind::Function(n,_,_,body)=&mut s.kind{
             ns.stmt(body)?;
             if !name.is_empty(){*n=format!("{name}.{n}");}
+        }else if let StmtKind::External(n,..)=&mut s.kind{
+            if !name.is_empty(){*n=format!("{name}.{n}");}
         }else{ns.stmt(s)?;}
     }
     Ok(())
@@ -108,7 +110,7 @@ impl Namespace<'_>{
             StmtKind::Block(stmts)=>{for s in stmts{self.stmt(s)?;}},
             StmtKind::If(e,yes,no)=>{self.expr(e)?;self.stmt(yes)?;if let Some(no)=no{self.stmt(no)?;}},
             StmtKind::While(e,body)=>{self.expr(e)?;self.stmt(body)?;},
-            StmtKind::Import(_)|StmtKind::Function(..)=>return Err(error(s.span,self.name,"declaration must be at module scope")),
+            StmtKind::Import(_)|StmtKind::Function(..)|StmtKind::External(..)=>return Err(error(s.span,self.name,"declaration must be at module scope")),
         }
         Ok(())
     }

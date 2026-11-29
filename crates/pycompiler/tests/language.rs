@@ -133,3 +133,33 @@ fn array_bounds_types_and_budgets(){
     let p=compile("while true {let x=[1,2];}").unwrap();assert!(execute_with_limits(&p,Limits{array_alloc_elements:3,..Default::default()}).unwrap_err().message.contains("allocation budget"));
     let p=compile("print([1,2]);print([3,4]);").unwrap();assert!(execute_with_limits(&p,Limits{output_array_elements:3,..Default::default()}).unwrap_err().message.contains("output array element"));
 }
+
+#[test]
+fn explicit_host_capabilities_and_binary_roundtrip(){
+    use pycompiler::{bytecode::{codec,VerifyLimits,HostSignature,Type},vm::{self,Limits,host::Registry}};
+    let p=compile("extern fn double(n: int) -> int; print(double(21));").unwrap();
+    assert!(vm::execute(&p,100).unwrap_err().message.contains("not registered"));
+    let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
+    assert_eq!(codec::encode(&decoded).unwrap(),bytes);
+    let mut h=Registry::new();h.register(HostSignature{name:"double".into(),params:vec![Type::Int],result:Type::Int},|args|{
+        match args{[Value::Int(n)]=>Ok(Value::Int(n*2)),_=>Err("invalid".into())}
+    }).unwrap();
+    let mut out=Vec::new();vm::execute_with_host(&decoded,Limits::default(),&mut out,&mut h).unwrap();
+    assert_eq!(out,vec![Value::Int(42)]);
+    assert!(vm::execute_with_host(&decoded,Limits{host_calls:0,..Limits::default()},&mut out,&mut h).unwrap_err().message.contains("host call limit"));
+    let p=compile("extern fn double(n: bool) -> int; print(double(true));").unwrap();
+    assert!(vm::execute_with_host(&p,Limits::default(),&mut out,&mut h).unwrap_err().message.contains("signature mismatch"));
+}
+#[test]
+fn host_result_contracts(){
+    use pycompiler::{bytecode::{HostSignature,Type},vm::{self,Limits,host::Registry}};
+    let mut h=Registry::new();
+    h.register(HostSignature{name:"bad".into(),params:vec![],result:Type::Float},|_|Ok(Value::Float(f64::NAN))).unwrap();
+    let p=compile("extern fn bad() -> float; print(bad());").unwrap();
+    assert!(vm::execute_with_host(&p,Limits::default(),&mut Vec::new(),&mut h).unwrap_err().message.contains("non-finite"));
+    let mut h=Registry::new();h.register(HostSignature{name:"bad".into(),params:vec![],result:Type::String},|_|Ok(Value::String("too long".into()))).unwrap();
+    let p=compile("extern fn bad() -> string; print(bad());").unwrap();
+    assert!(vm::execute_with_host(&p,Limits{string_alloc_bytes:1,..Limits::default()},&mut Vec::new(),&mut h).unwrap_err().message.contains("allocation budget"));
+    assert!(compile("extern fn x(a: int,a: int) -> int;").is_err());
+    assert!(compile("{extern fn x() -> int;}").is_err());
+}

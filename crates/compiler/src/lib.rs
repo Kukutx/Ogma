@@ -4,19 +4,24 @@ use pyc_syntax::parser::{Expr, ExprKind, Op, Stmt, StmtKind, Type, Value};
 
 pub use pyc_bytecode::{Body, Instruction, Located, Program, VerifyLimits};
 #[derive(Clone)]
-struct Signature { id: usize, params: Vec<Type>, result: Type }
+struct Signature { id: Option<usize>, params: Vec<Type>, result: Type }
 pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
     let mut signatures = HashMap::new();
     let mut declarations = Vec::new();
     for s in stmts {
         if let StmtKind::Function(name, params, result, _) = &s.kind {
-            let signature = Signature { id: declarations.len()+1, params: params.iter().map(|(_,t)|*t).collect(), result:*result };
+            let signature = Signature { id: Some(declarations.len()+1), params: params.iter().map(|(_,t)|*t).collect(), result:*result };
             if signatures.insert(name.clone(),signature).is_some() { return Err(Diagnostic::new(s.span,"duplicate function")); }
             declarations.push(s);
+        } else if let StmtKind::External(name,params,result)=&s.kind {
+            let mut names=std::collections::HashSet::new();
+            if params.iter().any(|(n,_)|!names.insert(n)){return Err(Diagnostic::new(s.span,"duplicate parameter"));}
+            let signature=Signature{id:None,params:params.iter().map(|(_,t)|*t).collect(),result:*result};
+            if signatures.insert(name.clone(),signature).is_some(){return Err(Diagnostic::new(s.span,"duplicate function"));}
         }
     }
     let mut entry = Compiler::new(&signatures,None);
-    for stmt in stmts { if !matches!(stmt.kind,StmtKind::Function(..)) { entry.stmt(stmt)?; } }
+    for stmt in stmts { if !matches!(stmt.kind,StmtKind::Function(..)|StmtKind::External(..)) { entry.stmt(stmt)?; } }
     let span = stmts.last().map_or(Span { start:0,end:0 },|s|s.span);
     entry.emit(Instruction::Halt,span);
     let mut bodies=vec![Body { name:"<entry>".into(),params:vec![],result:None,code:entry.code,slots:entry.slots }];
@@ -61,7 +66,7 @@ impl<'a> Compiler<'a> {
         use Instruction::*;
         match &s.kind {
             StmtKind::Import(..) => return Err(Diagnostic::new(s.span,"import requires module loader and module scope")),
-            StmtKind::Function(..) => return Err(Diagnostic::new(s.span,"functions must be declared at module scope")),
+            StmtKind::Function(..)|StmtKind::External(..) => return Err(Diagnostic::new(s.span,"functions must be declared at module scope")),
             StmtKind::Return(e) => {
                 let target=self.result.ok_or_else(||Diagnostic::new(s.span,"return outside function"))?;
                 let actual=self.expr(e)?; self.coerce(actual,target,e.span)?; self.emit(Return,s.span);
@@ -140,8 +145,9 @@ impl<'a> Compiler<'a> {
             ExprKind::Call(name,args) => {
                 let sig=self.signatures.get(name).cloned().ok_or_else(||Diagnostic::new(e.span,format!("unknown function {name}")))?;
                 if args.len()!=sig.params.len() {return Err(Diagnostic::new(e.span,"incorrect argument count"));}
-                for (arg,target) in args.iter().zip(sig.params) {let actual=self.expr(arg)?; self.coerce(actual,target,arg.span)?;}
-                self.emit(Call(sig.id),e.span); sig.result
+                for (arg,target) in args.iter().zip(sig.params.iter().copied()) {let actual=self.expr(arg)?; self.coerce(actual,target,arg.span)?;}
+                let instruction=match sig.id{Some(id)=>Call(id),None=>HostCall(std::sync::Arc::new(pyc_bytecode::HostSignature{name:name.clone(),params:sig.params,result:sig.result}))};
+                self.emit(instruction,e.span); sig.result
             }
             ExprKind::Unary(op, inner) => {
                 let t = self.expr(inner)?;

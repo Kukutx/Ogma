@@ -3,7 +3,7 @@ use crate::{Diagnostic, Span};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Int(i64), Float(f64), Bool(bool), Char(char), String(String), Ident(String),
-    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Print, If, Else, While, Fn, Return, Import, Len,
+    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Print, If, Else, While, Fn, Return, Import, Len, Extern,
     LBrace, RBrace, LParen, RParen, LBracket, RBracket, Semi, Assign, Comma, Colon, Arrow, Dot,
     Plus, Minus, Star, Slash, Percent, Bang, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Eof,
 }
@@ -46,7 +46,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 match &source[start..i] {
                     "int" => Kind::IntTy, "float" => Kind::FloatTy, "bool" => Kind::BoolTy,
                     "char" => Kind::CharTy, "string" => Kind::StringTy, "let" => Kind::Let, "print" => Kind::Print,
-                    "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "return" => Kind::Return, "import" => Kind::Import, "len" => Kind::Len,
+                    "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "extern" => Kind::Extern, "return" => Kind::Return, "import" => Kind::Import, "len" => Kind::Len,
                     "true" | "True" => Kind::Bool(true), "false" | "False" => Kind::Bool(false),
                     s => Kind::Ident(s.to_owned()),
                 }

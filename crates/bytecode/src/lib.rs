@@ -5,7 +5,16 @@ mod verify;
 use pyc_diagnostics::{Diagnostic, Span};
 pub use pyc_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS};
 #[derive(Debug, Clone)]
-pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), Index, Length }
+pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), Index, Length, HostCall(std::sync::Arc<HostSignature>) }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct HostSignature{pub name:String,pub params:Vec<Type>,pub result:Type}
+impl HostSignature{
+    pub fn valid(&self)->bool{
+        !self.name.is_empty()&&self.name.len()<=256&&self.params.len()<=128&&self.name.split('.').all(|part|{
+            let mut b=part.bytes();b.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&b.all(|c|c.is_ascii_alphanumeric()||c==b'_')
+        })
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Located { pub instruction: Instruction, pub span: Span }
 #[derive(Debug, Clone)]
@@ -28,6 +37,8 @@ impl Program {
         }
         let mut total = 0usize;
         let mut string_bytes=0usize;
+        let mut host_bytes=0usize;
+        let mut host_names=std::collections::BTreeMap::new();
         let mut max_stack = 0;
         let mut work=verify::MAX_WORK;
         for (index, body) in bodies.iter().enumerate() {
@@ -36,6 +47,13 @@ impl Program {
                 return Err(Diagnostic::new(span, "invalid body or bytecode size limit"));
             }
             for loc in &body.code {
+                if let Instruction::HostCall(sig)=&loc.instruction{
+                    if !sig.valid(){return Err(Diagnostic::new(loc.span,"invalid host signature"));}
+                    host_bytes=host_bytes.checked_add(sig.name.len()+sig.params.len()+1).filter(|n|*n<=8*1024*1024).ok_or_else(||Diagnostic::new(loc.span,"host signature budget exceeded"))?;
+                    if let Some(old)=host_names.insert(sig.name.as_str(),sig.as_ref()){
+                        if old!=sig.as_ref(){return Err(Diagnostic::new(loc.span,"conflicting host signatures"));}
+                    }
+                }
                 if let Instruction::Push(Value::String(s))=&loc.instruction {
                     string_bytes=string_bytes.checked_add(s.len()).ok_or_else(||Diagnostic::new(loc.span,"string constant size overflow"))?;
                     if s.len()>MAX_STRING_BYTES || string_bytes>8*1024*1024 {return Err(Diagnostic::new(loc.span,"string constant limit exceeded"));}
