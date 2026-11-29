@@ -1,5 +1,5 @@
 //! Explicit capabilities. A registered signature must match the bytecode exactly.
-use pyc_bytecode::{HostSignature,Value,MAX_STRING_BYTES};
+use veyra_bytecode::{HostSignature,Value,MAX_STRING_BYTES};
 use std::collections::BTreeMap;
 pub trait Host{
     fn call(&mut self,signature:&HostSignature,args:&[Value])->Result<Value,String>;

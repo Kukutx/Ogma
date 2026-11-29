@@ -3,8 +3,8 @@ pub mod eval;
 pub mod types;
 pub mod cfg;
 mod verify;
-use pyc_diagnostics::{Diagnostic, Span};
-pub use pyc_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS};
+use veyra_diagnostics::{Diagnostic, Span};
+pub use veyra_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS};
 #[derive(Debug, Clone)]
 pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), Index, Length, HostCall(std::sync::Arc<HostSignature>) }
 #[derive(Debug,Clone,PartialEq,Eq)]

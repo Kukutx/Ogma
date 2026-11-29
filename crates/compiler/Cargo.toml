@@ -1,5 +1,5 @@
 [package]
-name = "pyc-compiler"
+name = "veyra-compiler"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +7,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-pyc-diagnostics = { path = "../diagnostics" }
-pyc-syntax = { path = "../syntax" }
-pyc-bytecode = { path = "../bytecode" }
+veyra-diagnostics = { path = "../diagnostics" }
+veyra-syntax = { path = "../syntax" }
+veyra-bytecode = { path = "../bytecode" }

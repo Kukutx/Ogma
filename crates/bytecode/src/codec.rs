@@ -1,7 +1,7 @@
 //! Versioned little-endian module encoding. Decoding always re-verifies bytecode.
 use super::{Body, Instruction, Located, Op, Program, Type, Value, VerifyLimits, Diagnostic, Span, Backend};
 pub const MAX_MODULE_BYTES:usize=32*1024*1024;
-const MAGIC:&[u8;8]=b"PYCBC\x04\x00\x00";
+const MAGIC:&[u8;8]=b"VYRBC\x04\x00\x00";
 const MAX_NAME:usize=4096;
 fn err(message:&str)->Diagnostic {Diagnostic::new(Span{start:0,end:0},message)}
 fn u32_value(v:usize)->Result<u32,Diagnostic>{u32::try_from(v).map_err(|_|err("module field exceeds u32"))}

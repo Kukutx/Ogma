@@ -1,8 +1,8 @@
 //! Resumable execution with one contiguous local-slot arena and a compact frame stack.
 //! A session borrows a fixed program, host and sink; terminal errors cannot be resumed.
 use crate::{host,Limits,OutputSink};
-use pyc_bytecode::{eval,Instruction,Program,Value};
-use pyc_diagnostics::{Diagnostic,Span};
+use veyra_bytecode::{eval,Instruction,Program,Value};
+use veyra_diagnostics::{Diagnostic,Span};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Progress{Paused,Halted}
@@ -72,7 +72,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                     let bytes=a.string_bytes().checked_add(b.string_bytes()).ok_or_else(||err("string size overflow"))?;
                     self.metrics.work=charge(self.metrics.work,bytes,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 }
-                if *op==pyc_bytecode::Op::Add&&matches!((&a,&b),(Value::String(_),Value::String(_))){
+                if *op==veyra_bytecode::Op::Add&&matches!((&a,&b),(Value::String(_),Value::String(_))){
                     let n=a.string_bytes().checked_add(b.string_bytes()).ok_or_else(||err("string size overflow"))?;
                     self.metrics.string_alloc_bytes=charge(self.metrics.string_alloc_bytes,n,self.limits.string_alloc_bytes).ok_or_else(||err("string allocation budget exhausted"))?;
                 }
@@ -82,7 +82,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 let start=self.stack.len().checked_sub(*n).filter(|i|*i>=self.stack_base).ok_or_else(||err("array stack underflow"))?;
                 self.metrics.array_alloc_elements=charge(self.metrics.array_alloc_elements,*n,self.limits.array_alloc_elements).ok_or_else(||err("array allocation budget exhausted"))?;
                 self.metrics.work=charge(self.metrics.work,*n,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
-                let array=pyc_bytecode::Array::new(*element,self.stack.split_off(start)).map_err(err)?;
+                let array=veyra_bytecode::Array::new(*element,self.stack.split_off(start)).map_err(err)?;
                 self.stack.push(Value::Array(array));
             }
             Index=>{

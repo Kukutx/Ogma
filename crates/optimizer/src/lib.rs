@@ -1,6 +1,6 @@
 //! Pluggable verified-bytecode optimization passes.
-use pyc_bytecode::{eval,Body,Instruction,Located,Program,VerifyLimits};
-use pyc_diagnostics::Diagnostic;
+use veyra_bytecode::{eval,Body,Instruction,Located,Program,VerifyLimits};
+use veyra_diagnostics::Diagnostic;
 pub trait Pass {
     fn name(&self)->&str;
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>;
@@ -23,7 +23,7 @@ impl Pass for ConstantFold{
 fn fold_body(body:&Body)->Result<Body,Diagnostic>{
     use Instruction::*;
     let code=&body.code;
-    let graph=pyc_bytecode::cfg::Graph::build(code)?;
+    let graph=veyra_bytecode::cfg::Graph::build(code)?;
     let mut leaders=vec![false;code.len()];
     for block in graph.blocks(){leaders[block.start]=true;}
     let mut remap=vec![0usize;code.len()];
@@ -37,7 +37,7 @@ fn fold_body(body:&Body)->Result<Body,Diagnostic>{
             Promote if available>=1=>match output.last().unwrap().instruction.clone(){Push(v)=>eval::promote(v).ok().map(|v|(1,v)),_=>None},
             Binary(op) if available>=2=>{
                 match (output[output.len()-2].instruction.clone(),output[output.len()-1].instruction.clone()){
-                    (Push(a),Push(b)) if !matches!((&a,&b),(pyc_bytecode::Value::String(_),_)|(_,pyc_bytecode::Value::String(_)))=>eval::binary(op,a,b).ok().map(|v|(2,v)),_=>None
+                    (Push(a),Push(b)) if !matches!((&a,&b),(veyra_bytecode::Value::String(_),_)|(_,veyra_bytecode::Value::String(_)))=>eval::binary(op,a,b).ok().map(|v|(2,v)),_=>None
                 }
             },
             _=>None,
@@ -64,7 +64,7 @@ impl Pass for ControlFlowSimplify{
 }
 fn simplify(body:&Body)->Result<Body,Diagnostic>{
     use Instruction::*;
-    use pyc_bytecode::{cfg::Graph,Value};
+    use veyra_bytecode::{cfg::Graph,Value};
     let mut code=body.code.clone();
     let graph=Graph::build(&code)?;
     for block in graph.blocks(){

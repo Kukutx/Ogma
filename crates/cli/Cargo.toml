@@ -1,12 +1,12 @@
 [package]
-name = "pyc-cli"
+name = "veyra-cli"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
 [lints]
 workspace = true
 [[bin]]
-name = "pycompiler"
+name = "veyra"
 path = "src/main.rs"
 [dependencies]
-pycompiler = { path = "../pycompiler" }
+veyra = { path = "../veyra" }

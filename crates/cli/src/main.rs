@@ -1,5 +1,5 @@
 use std::{io::{self, Read}, process::ExitCode};
-use pycompiler::bytecode::{Backend, TextBackend, VerifyLimits, codec};
+use veyra::bytecode::{Backend, TextBackend, VerifyLimits, codec};
 fn main()->ExitCode{
     match entry(){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");ExitCode::FAILURE}}
 }
@@ -9,42 +9,42 @@ fn read(path:&str,max:usize)->Result<Vec<u8>,Box<dyn std::error::Error>>{
     if bytes.len()>max{return Err("input size limit exceeded".into());}Ok(bytes)
 }
 struct DirectoryResolver{root:std::path::PathBuf}
-impl pycompiler::modules::ModuleResolver for DirectoryResolver{
+impl veyra::modules::ModuleResolver for DirectoryResolver{
     fn load(&mut self,name:&str)->Result<String,String>{
-        let path=self.root.join(format!("{name}.pyc"));
+        let path=self.root.join(format!("{name}.vyr"));
         // Canonical containment prevents symlinks from escaping the project directory.
         let path=path.canonicalize().map_err(|e|e.to_string())?;
         if !path.starts_with(&self.root){return Err("module outside project directory".into());}
         let p=path.to_str().ok_or("non-UTF8 module path")?;
-        String::from_utf8(read(p,pycompiler::MAX_SOURCE_BYTES).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+        String::from_utf8(read(p,veyra::MAX_SOURCE_BYTES).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
     }
 }
 fn entry()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().skip(1).collect();
-    let command=args.first().ok_or("usage: pycompiler <check|emit|run|build|build-opt|exec> <file|-> [fuel|output]")?.as_str();
+    let command=args.first().ok_or("usage: veyra <check|emit|run|build|build-opt|exec> <file|-> [fuel|output]")?.as_str();
     let path=args.get(1).ok_or("missing input path")?;
     if args.len()>3{return Err("unexpected argument".into());}
     if command=="exec"{
         let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);
         let program=codec::decode(&read(path,codec::MAX_MODULE_BYTES)?,VerifyLimits::default())?;
-        for value in pycompiler::vm::execute(&program,fuel)?.output{println!("{value}");}
+        for value in veyra::vm::execute(&program,fuel)?.output{println!("{value}");}
         return Ok(());
     }
     if !matches!(command,"check"|"emit"|"run"|"build"|"build-opt"){return Err("unknown command".into());}
-    let bytes=read(path,pycompiler::MAX_SOURCE_BYTES)?;
+    let bytes=read(path,veyra::MAX_SOURCE_BYTES)?;
     let source=std::str::from_utf8(&bytes)?;
     let program=if path=="-"{
-        pycompiler::compile(source)?
+        veyra::compile(source)?
     }else{
         let absolute=std::path::Path::new(path).canonicalize()?;
         let root=absolute.parent().ok_or("missing source directory")?.to_owned();
-        pycompiler::modules::compile(source,&mut DirectoryResolver{root},Default::default())?
+        veyra::modules::compile(source,&mut DirectoryResolver{root},Default::default())?
     };
-    let program=if command=="build-opt"{pycompiler::optimizer::optimize_default(&program,VerifyLimits::default())?}else{program};
+    let program=if command=="build-opt"{veyra::optimizer::optimize_default(&program,VerifyLimits::default())?}else{program};
     match command{
         "check" if args.len()==2=>println!("OK"),
         "emit" if args.len()==2=>print!("{}",TextBackend.emit(&program)?),
-        "run"=>{let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);for value in pycompiler::vm::execute(&program,fuel)?.output{println!("{value}");}},
+        "run"=>{let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);for value in veyra::vm::execute(&program,fuel)?.output{println!("{value}");}},
         "build"|"build-opt"=>{let output=args.get(2).ok_or("missing output module path")?;let artifact=codec::encode(&program)?;
             // Avoid overwriting an existing file, including the input source.
             use std::io::Write;

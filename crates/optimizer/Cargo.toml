@@ -1,10 +1,10 @@
 [package]
-name = "pyc-optimizer"
+name = "veyra-optimizer"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
 [lints]
 workspace = true
 [dependencies]
-pyc-bytecode = { path = "../bytecode" }
-pyc-diagnostics = { path = "../diagnostics" }
+veyra-bytecode = { path = "../bytecode" }
+veyra-diagnostics = { path = "../diagnostics" }

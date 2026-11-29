@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use pyc_diagnostics::{Diagnostic, Span};
-use pyc_syntax::parser::{Expr, ExprKind, Op, Stmt, StmtKind, Type, Value};
+use veyra_diagnostics::{Diagnostic, Span};
+use veyra_syntax::parser::{Expr, ExprKind, Op, Stmt, StmtKind, Type, Value};
 
-pub use pyc_bytecode::{Body, Instruction, Located, Program, VerifyLimits};
+pub use veyra_bytecode::{Body, Instruction, Located, Program, VerifyLimits};
 #[derive(Clone)]
 struct Signature { id: Option<usize>, params: Vec<Type>, result: Type }
 pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
@@ -146,12 +146,12 @@ impl<'a> Compiler<'a> {
                 let sig=self.signatures.get(name).cloned().ok_or_else(||Diagnostic::new(e.span,format!("unknown function {name}")))?;
                 if args.len()!=sig.params.len() {return Err(Diagnostic::new(e.span,"incorrect argument count"));}
                 for (arg,target) in args.iter().zip(sig.params.iter().copied()) {let actual=self.expr(arg)?; self.coerce(actual,target,arg.span)?;}
-                let instruction=match sig.id{Some(id)=>Call(id),None=>HostCall(std::sync::Arc::new(pyc_bytecode::HostSignature{name:name.clone(),params:sig.params,result:sig.result}))};
+                let instruction=match sig.id{Some(id)=>Call(id),None=>HostCall(std::sync::Arc::new(veyra_bytecode::HostSignature{name:name.clone(),params:sig.params,result:sig.result}))};
                 self.emit(instruction,e.span); sig.result
             }
             ExprKind::Unary(op, inner) => {
                 let t = self.expr(inner)?;
-                let result=pyc_bytecode::types::unary(*op,t).ok_or_else(||Diagnostic::new(e.span,"invalid unary operand"))?;
+                let result=veyra_bytecode::types::unary(*op,t).ok_or_else(||Diagnostic::new(e.span,"invalid unary operand"))?;
                 self.emit(Unary(*op), e.span); result
             }
             ExprKind::Binary(op, a, b) if matches!(op, Op::And | Op::Or) => {
@@ -167,7 +167,7 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Binary(op, a, b) => {
                 let l = self.expr(a)?; let r = self.expr(b)?;
-                let t=pyc_bytecode::types::binary(*op,l,r).ok_or_else(||Diagnostic::new(e.span,"incompatible binary operands"))?;
+                let t=veyra_bytecode::types::binary(*op,l,r).ok_or_else(||Diagnostic::new(e.span,"incompatible binary operands"))?;
                 self.emit(Binary(*op), e.span); t
             }
         };

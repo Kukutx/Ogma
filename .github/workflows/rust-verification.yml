@@ -19,20 +19,20 @@ jobs:
           RUSTFLAGS: -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace --release
-      - run: cargo run -p pyc-cli -- check examples/demo.pyc
-      - run: cargo run -p pyc-cli -- emit examples/demo.pyc
-      - run: cargo run -p pyc-cli -- run examples/demo.pyc
-      - run: cargo run -p pyc-cli -- build examples/functions.pyc functions.pycb
-      - run: cargo run -p pyc-cli -- exec functions.pycb
-      - run: cargo run -p pyc-cli -- build-opt examples/functions.pyc optimized.pycb
-      - run: cargo run -p pyc-cli -- exec optimized.pycb
-      - run: cargo run -p pyc-cli -- run examples/modules/main.pyc
-      - run: cargo run -p pyc-cli -- build-opt examples/modules/main.pyc modules.pycb
-      - run: cargo run -p pyc-cli -- exec modules.pycb
-      - run: cargo run -p pyc-cli -- run examples/strings.pyc
-      - run: cargo run -p pyc-cli -- build examples/strings.pyc strings.pycb
-      - run: cargo run -p pyc-cli -- exec strings.pycb
-      - run: cargo run -p pyc-cli -- run examples/arrays.pyc
-      - run: cargo run -p pyc-cli -- build-opt examples/arrays.pyc arrays.pycb
-      - run: cargo run -p pyc-cli -- exec arrays.pycb
-      - run: cargo run --release -p pycompiler --example perf
+      - run: cargo run -p veyra-cli -- check examples/demo.vyr
+      - run: cargo run -p veyra-cli -- emit examples/demo.vyr
+      - run: cargo run -p veyra-cli -- run examples/demo.vyr
+      - run: cargo run -p veyra-cli -- build examples/functions.vyr functions.vyrb
+      - run: cargo run -p veyra-cli -- exec functions.vyrb
+      - run: cargo run -p veyra-cli -- build-opt examples/functions.vyr optimized.vyrb
+      - run: cargo run -p veyra-cli -- exec optimized.vyrb
+      - run: cargo run -p veyra-cli -- run examples/modules/main.vyr
+      - run: cargo run -p veyra-cli -- build-opt examples/modules/main.vyr modules.vyrb
+      - run: cargo run -p veyra-cli -- exec modules.vyrb
+      - run: cargo run -p veyra-cli -- run examples/strings.vyr
+      - run: cargo run -p veyra-cli -- build examples/strings.vyr strings.vyrb
+      - run: cargo run -p veyra-cli -- exec strings.vyrb
+      - run: cargo run -p veyra-cli -- run examples/arrays.vyr
+      - run: cargo run -p veyra-cli -- build-opt examples/arrays.vyr arrays.vyrb
+      - run: cargo run -p veyra-cli -- exec arrays.vyrb
+      - run: cargo run --release -p veyra --example perf

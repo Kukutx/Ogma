@@ -1,4 +1,4 @@
-use pycompiler::{compile, run, parser::Value};
+use veyra::{compile, run, parser::Value};
 #[test]
 fn legacy_program_and_promotion() {
     let result = run("{int x; float y; float c; float d; x = 1; y = 3.14; c = x + y; d = x + y + c; print(d);}", 1000).unwrap();
@@ -31,10 +31,10 @@ fn checked_runtime_and_fuel() {
 #[test]
 fn bounded_output_and_memory() {
     let program = compile("while true {print(1);}").unwrap();
-    let err = pycompiler::vm::execute_with_limits(&program, pycompiler::vm::Limits { output_values: 2, ..Default::default() }).unwrap_err();
+    let err = veyra::vm::execute_with_limits(&program, veyra::vm::Limits { output_values: 2, ..Default::default() }).unwrap_err();
     assert!(err.message.contains("output limit"));
     let p = compile("let x = 1; print(x);").unwrap();
-    assert!(pycompiler::vm::execute_with_limits(&p, pycompiler::vm::Limits { slots: 0, ..Default::default() }).is_err());
+    assert!(veyra::vm::execute_with_limits(&p, veyra::vm::Limits { slots: 0, ..Default::default() }).is_err());
 }
 
 #[test]
@@ -48,18 +48,18 @@ fn recursion_and_forward_calls() {
 fn functions_reject_invalid_contracts() {
     for s in ["fn f() -> int {}", "fn f() -> int {return true;}", "fn f(x: int,x: int) -> int {return x;}", "return 1;", "fn f(x: int) -> int {return x;} print(f());", "{fn f() -> int {return 1;}}"] { assert!(compile(s).is_err(),"{s}"); }
     let p=compile("fn looped() -> int {return looped();} print(looped());").unwrap();
-    let e=pycompiler::vm::execute_with_limits(&p,pycompiler::vm::Limits{call_depth:4,..Default::default()}).unwrap_err();
+    let e=veyra::vm::execute_with_limits(&p,veyra::vm::Limits{call_depth:4,..Default::default()}).unwrap_err();
     assert!(e.message.contains("call depth"));
 }
 
 #[test]
 fn portable_module_roundtrip_and_malformed_input(){
-    use pycompiler::bytecode::{codec,VerifyLimits};
+    use veyra::bytecode::{codec,VerifyLimits};
     let p=compile("fn f(n: int) -> int {if n == 0 {return 1;} return n*f(n-1);} print(f(5));").unwrap();
     let bytes=codec::encode(&p).unwrap();
     let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
     assert_eq!(codec::encode(&decoded).unwrap(),bytes);
-    assert_eq!(pycompiler::vm::execute(&decoded,1000).unwrap().output,vec![Value::Int(120)]);
+    assert_eq!(veyra::vm::execute(&decoded,1000).unwrap().output,vec![Value::Int(120)]);
     for n in 0..bytes.len(){assert!(codec::decode(&bytes[..n],VerifyLimits::default()).is_err(),"truncation at {n}");}
     let mut bad=bytes.clone();bad[5]=255;assert!(codec::decode(&bad,VerifyLimits::default()).is_err());
     let mut bad=bytes.clone();bad.push(0);assert!(codec::decode(&bad,VerifyLimits::default()).is_err());
@@ -69,21 +69,21 @@ fn portable_module_roundtrip_and_malformed_input(){
 #[test]
 fn optimization_preserves_results_and_faults(){
     let source="fn calc(n: int) -> int {while n > 0 {n = n - (1+0);} if n == 0 {return (2+3)*(4+5);} return 0;} print(calc(3)); print(!(true)); print(1+2.5);";
-    let plain=compile(source).unwrap();let opt=pycompiler::compile_optimized(source).unwrap();
-    let a=pycompiler::vm::execute(&plain,1000).unwrap();
-    let b=pycompiler::vm::execute(&opt,1000).unwrap();
+    let plain=compile(source).unwrap();let opt=veyra::compile_optimized(source).unwrap();
+    let a=veyra::vm::execute(&plain,1000).unwrap();
+    let b=veyra::vm::execute(&opt,1000).unwrap();
     assert_eq!(a.output,b.output);assert!(b.steps<a.steps);
-    let count=|p:&pycompiler::bytecode::Program|p.bodies().iter().map(|b|b.code.len()).sum::<usize>();
+    let count=|p:&veyra::bytecode::Program|p.bodies().iter().map(|b|b.code.len()).sum::<usize>();
     assert!(count(&opt)<count(&plain));
     for s in ["print(1/0);","print(9223372036854775807+1);","print(false && (1/0==0));"]{
-        let a=pycompiler::vm::execute(&compile(s).unwrap(),100);
-        let b=pycompiler::vm::execute(&pycompiler::compile_optimized(s).unwrap(),100);
+        let a=veyra::vm::execute(&compile(s).unwrap(),100);
+        let b=veyra::vm::execute(&veyra::compile_optimized(s).unwrap(),100);
         match (a,b){(Ok(a),Ok(b))=>assert_eq!(a.output,b.output),(Err(a),Err(b))=>assert_eq!(a,b),_=>panic!("optimization changed semantics")}
     }
 }
 #[test]
 fn host_output_is_bounded_and_fallible(){
-    use pycompiler::vm::{Limits,OutputSink,execute_to};
+    use veyra::vm::{Limits,OutputSink,execute_to};
     struct Sink{n:usize}
     impl OutputSink for Sink{fn emit(&mut self,_:Value)->Result<(),String>{self.n+=1;Ok(())}}
     let p=compile("print(1);print(2);").unwrap();let mut sink=Sink{n:0};
@@ -95,17 +95,17 @@ fn host_output_is_bounded_and_fallible(){
 
 #[test]
 fn utf8_strings_functions_and_codec(){
-    use pycompiler::bytecode::{codec,VerifyLimits};
+    use veyra::bytecode::{codec,VerifyLimits};
     let src=r#"fn greet(x: string) -> string {return "你好, " + x;} string empty; print(empty); print(greet("Rust")); print("é" == "é"); print("a" != "b");"#;
     let p=compile(src).unwrap();let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
     let expected=vec![Value::String("".into()),Value::String("你好, Rust".into()),Value::Bool(true),Value::Bool(true)];
-    assert_eq!(pycompiler::vm::execute(&decoded,1000).unwrap().output,expected);
-    assert_eq!(pycompiler::vm::execute(&pycompiler::compile_optimized(src).unwrap(),1000).unwrap().output,expected);
+    assert_eq!(veyra::vm::execute(&decoded,1000).unwrap().output,expected);
+    assert_eq!(veyra::vm::execute(&veyra::compile_optimized(src).unwrap(),1000).unwrap().output,expected);
     for n in 0..bytes.len(){assert!(codec::decode(&bytes[..n],VerifyLimits::default()).is_err());}
 }
 #[test]
 fn string_limits_and_errors(){
-    use pycompiler::vm::{Limits,execute_with_limits};
+    use veyra::vm::{Limits,execute_with_limits};
     let p=compile(r#"let s="a"; while true {s=s+s;}"#).unwrap();
     assert!(execute_with_limits(&p,Limits{string_alloc_bytes:6,..Default::default()}).unwrap_err().message.contains("allocation budget"));
     let p=compile(r#"print("abc"); print("abc");"#).unwrap();
@@ -117,17 +117,17 @@ fn string_limits_and_errors(){
 
 #[test]
 fn arrays_functions_and_roundtrip(){
-    use pycompiler::bytecode::{codec,VerifyLimits};
+    use veyra::bytecode::{codec,VerifyLimits};
     let src=r#"fn sum(a: int[]) -> int {let i=0;let total=0;while i<len(a) {total=total+a[i];i=i+1;}return total;} int[] empty;print(len(empty));let values=[1,2,3*4];print(sum(values));print(["你好","Rust"][1]);"#;
     let expected=vec![Value::Int(0),Value::Int(15),Value::String("Rust".into())];
-    let p=pycompiler::compile_optimized(src).unwrap();let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
-    assert_eq!(pycompiler::vm::execute(&decoded,1000).unwrap().output,expected);
+    let p=veyra::compile_optimized(src).unwrap();let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
+    assert_eq!(veyra::vm::execute(&decoded,1000).unwrap().output,expected);
     assert_eq!(run(src,1000).unwrap().output,expected);
     assert_eq!(codec::encode(&decoded).unwrap(),bytes);
 }
 #[test]
 fn array_bounds_types_and_budgets(){
-    use pycompiler::vm::{Limits,execute_with_limits};
+    use veyra::vm::{Limits,execute_with_limits};
     for src in ["let x=[];","let x=[1,true];","let x=[[1]];","print([1][true]);","print(len(1));","print([1]==[1]);","fn f(x: int[]) -> int {return len(x);} print(f([true]));"]{assert!(compile(src).is_err(),"{src}");}
     for src in ["print([1][-1]);","print([1][1]);","int[] x; print(x[0]);"]{assert!(run(src,100).unwrap_err().message.contains("out of bounds"));}
     let p=compile("while true {let x=[1,2];}").unwrap();assert!(execute_with_limits(&p,Limits{array_alloc_elements:3,..Default::default()}).unwrap_err().message.contains("allocation budget"));
@@ -136,7 +136,7 @@ fn array_bounds_types_and_budgets(){
 
 #[test]
 fn explicit_host_capabilities_and_binary_roundtrip(){
-    use pycompiler::{bytecode::{codec,VerifyLimits,HostSignature,Type},vm::{self,Limits,host::Registry}};
+    use veyra::{bytecode::{codec,VerifyLimits,HostSignature,Type},vm::{self,Limits,host::Registry}};
     let p=compile("extern fn double(n: int) -> int; print(double(21));").unwrap();
     assert!(vm::execute(&p,100).unwrap_err().message.contains("not registered"));
     let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
@@ -152,7 +152,7 @@ fn explicit_host_capabilities_and_binary_roundtrip(){
 }
 #[test]
 fn host_result_contracts(){
-    use pycompiler::{bytecode::{HostSignature,Type},vm::{self,Limits,host::Registry}};
+    use veyra::{bytecode::{HostSignature,Type},vm::{self,Limits,host::Registry}};
     let mut h=Registry::new();
     h.register(HostSignature{name:"bad".into(),params:vec![],result:Type::Float},|_|Ok(Value::Float(f64::NAN))).unwrap();
     let p=compile("extern fn bad() -> float; print(bad());").unwrap();
@@ -166,7 +166,7 @@ fn host_result_contracts(){
 
 #[test]
 fn resumable_sessions_match_one_shot_and_keep_metrics(){
-    use pycompiler::vm::{self,Limits,Session,Progress,host::Deny};
+    use veyra::vm::{self,Limits,Session,Progress,host::Deny};
     let p=compile("fn fact(n: int) -> int {if n<=1 {return 1;} return n*fact(n-1);} print(fact(6)); print([1,2,3]);").unwrap();
     let expected=vm::execute(&p,1000).unwrap();
     for slice in [1,2,7,128]{
@@ -185,14 +185,14 @@ fn resumable_sessions_match_one_shot_and_keep_metrics(){
 }
 #[test]
 fn session_errors_are_terminal_and_fuel_is_global(){
-    use pycompiler::vm::{Limits,Session,Progress,host::Deny};
+    use veyra::vm::{Limits,Session,Progress,host::Deny};
     let p=compile("print(1); while true {}").unwrap();
     let mut out=Vec::new();let mut host=Deny;
     let mut s=Session::new(&p,Limits{fuel:7,..Default::default()},&mut out,&mut host).unwrap();
     assert_eq!(s.run_slice(3),Ok(Progress::Paused));assert_eq!(s.run_slice(4),Ok(Progress::Paused));
     let err=s.run_slice(1).unwrap_err();assert!(err.message.contains("instruction budget exhausted"));
     assert_eq!(s.run_slice(999).unwrap_err(),err);assert_eq!(s.metrics().steps,7);drop(s);assert_eq!(out,vec![Value::Int(1)]);
-    use pycompiler::{bytecode::{HostSignature,Type},vm::host::Registry};
+    use veyra::{bytecode::{HostSignature,Type},vm::host::Registry};
     let p=compile("extern fn fail() -> int; print(fail());").unwrap();
     let mut count=0;let mut host=Registry::new();host.register(HostSignature{name:"fail".into(),params:vec![],result:Type::Int},|_|{count+=1;Err("denied".into())}).unwrap();
     let mut out=Vec::new();let mut s=Session::new(&p,Limits::default(),&mut out,&mut host).unwrap();
@@ -202,16 +202,16 @@ fn session_errors_are_terminal_and_fuel_is_global(){
 
 #[test]
 fn shared_cfg_prunes_dead_paths_without_changing_faults(){
-    use pycompiler::{bytecode::{codec,VerifyLimits},vm};
+    use veyra::{bytecode::{codec,VerifyLimits},vm};
     let src="fn f(n: int) -> int { if false {return 1/0;} if 2+3==5 {return n+1;} return 99;} print(f(4));";
-    let p=compile(src).unwrap();let opt=pycompiler::compile_optimized(src).unwrap();
+    let p=compile(src).unwrap();let opt=veyra::compile_optimized(src).unwrap();
     let a=vm::execute(&p,1000).unwrap();let b=vm::execute(&opt,1000).unwrap();
     assert_eq!(a.output,b.output);assert_eq!(b.output,vec![Value::Int(5)]);assert!(b.steps<a.steps);
-    let count=|p:&pycompiler::bytecode::Program|p.bodies().iter().map(|b|b.code.len()).sum::<usize>();
+    let count=|p:&veyra::bytecode::Program|p.bodies().iter().map(|b|b.code.len()).sum::<usize>();
     assert!(count(&opt)<count(&p));let data=codec::encode(&opt).unwrap();assert_eq!(vm::execute(&codec::decode(&data,VerifyLimits::default()).unwrap(),1000).unwrap().output,b.output);
     for seed in 0..64 {
         let s=format!("let x={seed}; while x<64 {{if false {{print(1/0);}} x=x+1;}} print(x);");
-        let p=compile(&s).unwrap();let q=pycompiler::compile_optimized(&s).unwrap();
+        let p=compile(&s).unwrap();let q=veyra::compile_optimized(&s).unwrap();
         assert_eq!(vm::execute(&p,2000).unwrap().output,vm::execute(&q,2000).unwrap().output);
     }
 }
@@ -222,14 +222,14 @@ fn rejects_combined_expression_depth_and_slot_type_conflicts(){
     for _ in 0..3{expression=format!("({expression}{})","+1".repeat(60));}
     let src=format!("print({expression});");
     assert!(compile(&src).unwrap_err().message.contains("expression tree depth"));
-    use pycompiler::bytecode::{Instruction::*,Located,Program,VerifyLimits};
+    use veyra::bytecode::{Instruction::*,Located,Program,VerifyLimits};
     let ops=vec![Push(Value::Bool(true)),JumpFalse(5),Push(Value::Int(1)),Store(0),Jump(7),Push(Value::Bool(true)),Store(0),Halt];
-    let code=ops.into_iter().map(|instruction|Located{instruction,span:pycompiler::Span{start:0,end:0}}).collect();
+    let code=ops.into_iter().map(|instruction|Located{instruction,span:veyra::Span{start:0,end:0}}).collect();
     assert!(Program::new(code,1,VerifyLimits::default()).is_err());
 }
 #[test]
 fn work_budget_accounts_for_expensive_operations(){
-    use pycompiler::vm::{Limits,execute_with_limits};
+    use veyra::vm::{Limits,execute_with_limits};
     let p=compile(&format!("print(\"{}\" == \"{}\");","x".repeat(1024),"x".repeat(1024))).unwrap();
     assert!(execute_with_limits(&p,Limits{work:100,..Default::default()}).unwrap_err().message.contains("work budget"));
     assert_eq!(execute_with_limits(&p,Limits::default()).unwrap().output,vec![Value::Bool(true)]);
