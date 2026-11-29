@@ -72,3 +72,5 @@ Runtime stack limits are applied to executed instructions and aggregate active c
 
 
 Disjoint lexical scopes and completed range/match temporaries reuse local slots of the same static type. Live bindings and parameters remain isolated; bytecode generation stays deterministic. No new bytecode opcode or format change is required.
+
+Run a bytecode artifact in a separate, time-bounded host-free worker: `ogma exec-isolated program.ogmb 5000`. The worker retains VM resource limits; this is process isolation, not an OS sandbox.

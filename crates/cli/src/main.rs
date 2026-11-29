@@ -1,4 +1,5 @@
-use std::{io::{self, Read}, process::ExitCode};
+use std::{io::{self, Read, Write}, process::ExitCode};
+mod isolated;
 use ogma::bytecode::{Backend, TextBackend, VerifyLimits, codec};
 fn main()->ExitCode{
     match entry(){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");ExitCode::FAILURE}}
@@ -21,13 +22,21 @@ impl ogma::modules::ModuleResolver for DirectoryResolver{
 }
 fn entry()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().skip(1).collect();
-    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|exec> <file|-> [fuel|output]")?.as_str();
+    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|exec|exec-isolated> <file|-> [fuel|output|timeout-ms]")?.as_str();
     let path=args.get(1).ok_or("missing input path")?;
     if args.len()>3{return Err("unexpected argument".into());}
+    if command=="exec-isolated"{
+        let timeout=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(5000);
+        let artifact=read(path,codec::MAX_MODULE_BYTES)?;
+        let output=isolated::execute(artifact,timeout)?;
+        io::stdout().lock().write_all(&output)?;
+        return Ok(());
+    }
     if command=="exec"{
         let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);
         let program=codec::decode(&read(path,codec::MAX_MODULE_BYTES)?,VerifyLimits::default())?;
-        for value in ogma::vm::execute(&program,fuel).map_err(|e|match program.source_map(){Some(map)=>map.annotate(e),None=>e})?.output{println!("{value}");}
+        let mut stdout=io::stdout().lock();
+        for value in ogma::vm::execute(&program,fuel).map_err(|e|match program.source_map(){Some(map)=>map.annotate(e),None=>e})?.output{writeln!(stdout,"{value}")?;}
         return Ok(());
     }
     if !matches!(command,"check"|"emit"|"run"|"build"|"build-opt"){return Err("unknown command".into());}
