@@ -16,3 +16,4 @@ pub fn run(source: &str, fuel: u64) -> Result<vm::Outcome, Diagnostic> {
 pub fn compile_optimized(source:&str)->Result<bytecode::Program,Diagnostic>{
     optimizer::optimize(&compile(source)?,&[&optimizer::ConstantFold],bytecode::VerifyLimits::default())
 }
+pub mod modules;

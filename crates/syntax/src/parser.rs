@@ -24,7 +24,7 @@ pub struct Stmt { pub kind: StmtKind, pub span: Span }
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Declare(Option<Type>, String, Option<Expr>), Assign(String, Expr), Print(Expr), Expr(Expr),
-    Function(String, Vec<(String, Type)>, Type, Box<Stmt>), Return(Expr),
+    Function(String, Vec<(String, Type)>, Type, Box<Stmt>), Return(Expr), Import(String),
     Block(Vec<Stmt>), If(Expr, Box<Stmt>, Option<Box<Stmt>>), While(Expr, Box<Stmt>),
 }
 pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
@@ -76,6 +76,7 @@ impl Parser {
         let start = self.current().span.start;
         if self.at(&Kind::LBrace) { return self.block(); }
         let kind = match self.current().kind.clone() {
+            Kind::Import => { self.next(); StmtKind::Import(self.name()?) }
             Kind::Fn => {
                 self.next(); let name = self.name()?; self.expect(&Kind::LParen)?;
                 let mut params = Vec::new();
@@ -125,7 +126,9 @@ impl Parser {
         let kind = match tok.kind {
             Kind::Int(v) => ExprKind::Literal(Value::Int(v)), Kind::Float(v) => ExprKind::Literal(Value::Float(v)),
             Kind::Bool(v) => ExprKind::Literal(Value::Bool(v)), Kind::Char(v) => ExprKind::Literal(Value::Char(v)),
-            Kind::Ident(v) => {
+            Kind::Ident(mut v) => {
+                let qualified=self.eat(&Kind::Dot);
+                if qualified { v.push('.'); v.push_str(&self.name()?); }
                 if self.eat(&Kind::LParen) {
                     let mut args = Vec::new();
                     if !self.at(&Kind::RParen) {
@@ -138,6 +141,7 @@ impl Parser {
                     let end = self.expect(&Kind::RParen)?.span.end;
                     return self.binary_tail(Expr { kind: ExprKind::Call(v, args), span: Span { start: tok.span.start, end } }, min);
                 }
+                if qualified { return Err(Diagnostic::new(tok.span,"qualified names must be called")); }
                 ExprKind::Name(v)
             },
             Kind::Minus | Kind::Bang => {

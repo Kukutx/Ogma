@@ -1,0 +1,138 @@
+//! Explicit host-provided module loading and deterministic static linking.
+//! No filesystem or network access is performed by this library.
+use crate::{Diagnostic,Span,MAX_SOURCE_BYTES,lexer,parser,compiler,bytecode};
+use parser::{Stmt,StmtKind,Expr,ExprKind};
+use std::collections::{BTreeMap,BTreeSet};
+
+pub trait ModuleResolver {
+    /// Resolve a validated single-component module identifier.
+    fn load(&mut self,name:&str)->Result<String,String>;
+}
+#[derive(Debug,Clone,Copy)]
+pub struct Limits{pub modules:usize,pub total_source_bytes:usize,pub depth:usize}
+impl Default for Limits{fn default()->Self{Self{modules:128,total_source_bytes:4*MAX_SOURCE_BYTES,depth:32}}}
+struct Unit{ast:Vec<Stmt>,imports:BTreeSet<String>,functions:BTreeSet<String>}
+fn error(span:Span,module:&str,message:impl std::fmt::Display)->Diagnostic{Diagnostic::new(span,format!("module {module}: {message}"))}
+fn valid_name(s:&str)->bool{
+    let mut b=s.bytes();
+    b.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&b.all(|c|c.is_ascii_alphanumeric()||c==b'_')&&s.len()<=128
+}
+fn parse_unit(name:&str,source:&str,library:bool)->Result<Unit,Diagnostic>{
+    let zero=Span{start:0,end:0};
+    if source.len()>MAX_SOURCE_BYTES{return Err(error(zero,name,"source size limit exceeded"));}
+    let wrap=|e:Diagnostic|error(e.span,name,e.message);
+    let mut ast=parser::parse(lexer::lex(source).map_err(wrap)?).map_err(wrap)?;
+    let mut imports=BTreeSet::new();let mut functions=BTreeSet::new();
+    for s in &ast{
+        match &s.kind{
+            StmtKind::Import(n)=>{
+                if !valid_name(n)||!imports.insert(n.clone()){return Err(error(s.span,name,"invalid or duplicate import"));}
+            }
+            StmtKind::Function(n,..)=>{
+                if !functions.insert(n.clone()){return Err(error(s.span,name,"duplicate function"));}
+            }
+            _ if library=>return Err(error(s.span,name,"library modules may contain only imports and functions")),
+            _=>{}
+        }
+    }
+    ast.retain(|s|!matches!(s.kind,StmtKind::Import(_)));
+    Ok(Unit{ast,imports,functions})
+}
+struct Loader<'a,R:?Sized>{resolver:&'a mut R,limits:Limits,units:BTreeMap<String,Unit>,active:BTreeSet<String>,bytes:usize}
+impl<R:ModuleResolver+?Sized> Loader<'_,R>{
+    fn visit(&mut self,name:&str,depth:usize)->Result<(),Diagnostic>{
+        let span=Span{start:0,end:0};
+        if self.active.contains(name){return Err(error(span,name,"cyclic import"));}
+        if self.units.contains_key(name){return Ok(());}
+        if depth>self.limits.depth.min(128)||self.units.len()+self.active.len()>=self.limits.modules.min(4096){
+            return Err(error(span,name,"module count or depth limit exceeded"));
+        }
+        let source=self.resolver.load(name).map_err(|e|error(span,name,e))?;
+        self.bytes=self.bytes.checked_add(source.len()).ok_or_else(||error(span,name,"source size overflow"))?;
+        if self.bytes>self.limits.total_source_bytes{return Err(error(span,name,"aggregate source limit exceeded"));}
+        let unit=parse_unit(name,&source,true)?;
+        self.active.insert(name.to_owned());
+        for dep in &unit.imports{self.visit(dep,depth+1)?;}
+        self.active.remove(name);self.units.insert(name.to_owned(),unit);Ok(())
+    }
+}
+/// Links imported function namespaces at AST level, then invokes the normal typed compiler.
+/// Libraries have no initialization code or global state.
+pub fn compile<R:ModuleResolver+?Sized>(entry:&str,resolver:&mut R,limits:Limits)->Result<bytecode::Program,Diagnostic>{
+    let span=Span{start:0,end:0};
+    if entry.len()>limits.total_source_bytes{return Err(error(span,"<entry>","aggregate source limit exceeded"));}
+    let mut root=parse_unit("<entry>",entry,false)?;
+    let mut loader=Loader{resolver,limits,units:BTreeMap::new(),active:BTreeSet::new(),bytes:entry.len()};
+    for dep in &root.imports{loader.visit(dep,1)?;}
+    let exports:BTreeMap<String,BTreeSet<String>>=loader.units.iter().map(|(n,u)|(n.clone(),u.functions.clone())).collect();
+    rewrite_unit("",&mut root,&exports)?;
+    let mut linked=root.ast;
+    for (name,mut unit) in loader.units{rewrite_unit(&name,&mut unit,&exports)?;linked.extend(unit.ast);}
+    compiler::compile(&linked)
+}
+fn rewrite_unit(name:&str,unit:&mut Unit,exports:&BTreeMap<String,BTreeSet<String>>)->Result<(),Diagnostic>{
+    let ns=Namespace{name,imports:&unit.imports,local:&unit.functions,exports};
+    for s in &mut unit.ast{
+        if let StmtKind::Function(n,_,_,body)=&mut s.kind{
+            ns.stmt(body)?;
+            if !name.is_empty(){*n=format!("{name}.{n}");}
+        }else{ns.stmt(s)?;}
+    }
+    Ok(())
+}
+struct Namespace<'a>{name:&'a str,imports:&'a BTreeSet<String>,local:&'a BTreeSet<String>,exports:&'a BTreeMap<String,BTreeSet<String>>}
+impl Namespace<'_>{
+    fn expr(&self,e:&mut Expr)->Result<(),Diagnostic>{
+        match &mut e.kind{
+            ExprKind::Call(n,args)=>{
+                if let Some((module,function))=n.split_once('.'){
+                    if !self.imports.contains(module){return Err(error(e.span,self.name,format!("module {module} not imported")));}
+                    if !self.exports.get(module).is_some_and(|f|f.contains(function)){return Err(error(e.span,self.name,format!("unknown export {n}")));}
+                }else if self.local.contains(n){
+                    if !self.name.is_empty(){*n=format!("{}.{n}",self.name);}
+                }else{return Err(error(e.span,self.name,format!("unknown local function {n}")));}
+                for arg in args{self.expr(arg)?;}
+            }
+            ExprKind::Unary(_,inner)=>self.expr(inner)?,
+            ExprKind::Binary(_,a,b)=>{self.expr(a)?;self.expr(b)?;}
+            ExprKind::Literal(_)|ExprKind::Name(_)=>{}
+        }
+        Ok(())
+    }
+    fn stmt(&self,s:&mut Stmt)->Result<(),Diagnostic>{
+        match &mut s.kind{
+            StmtKind::Declare(_,_,Some(e))|StmtKind::Assign(_,e)|StmtKind::Print(e)|StmtKind::Expr(e)|StmtKind::Return(e)=>self.expr(e)?,
+            StmtKind::Declare(_,_,None)=>{},
+            StmtKind::Block(stmts)=>{for s in stmts{self.stmt(s)?;}},
+            StmtKind::If(e,yes,no)=>{self.expr(e)?;self.stmt(yes)?;if let Some(no)=no{self.stmt(no)?;}},
+            StmtKind::While(e,body)=>{self.expr(e)?;self.stmt(body)?;},
+            StmtKind::Import(_)|StmtKind::Function(..)=>return Err(error(s.span,self.name,"declaration must be at module scope")),
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{vm,parser::Value};
+    struct Map(BTreeMap<String,String>,usize);
+    impl ModuleResolver for Map{
+        fn load(&mut self,n:&str)->Result<String,String>{self.1+=1;self.0.get(n).cloned().ok_or_else(||"not found".into())}
+    }
+    fn resolver(s:&[(&str,&str)])->Map{Map(s.iter().map(|(n,v)|(n.to_string(),v.to_string())).collect(),0)}
+    #[test]fn transitive_namespaces_and_deduplication(){
+        let mut r=resolver(&[("math","import helper; fn twice(n: int) -> int {return helper.inc(n)+inc(n);} fn inc(n: int) -> int {return n;}"),("helper","fn inc(n: int) -> int {return n+1;}")]);
+        let p=compile("import math; import helper; fn inc(n: int) -> int {return 100;} print(math.twice(3)); print(helper.inc(3)); print(inc(3));",&mut r,Limits::default()).unwrap();
+        assert_eq!(r.1,2);
+        assert_eq!(vm::execute(&p,1000).unwrap().output,vec![Value::Int(7),Value::Int(4),Value::Int(100)]);
+        let p2=compile("import math; import helper; fn inc(n: int) -> int {return 100;} print(math.twice(3)); print(helper.inc(3)); print(inc(3));",&mut r,Limits::default()).unwrap();
+        assert_eq!(bytecode::codec::encode(&p).unwrap(),bytecode::codec::encode(&p2).unwrap());
+    }
+    #[test]fn rejects_cycles_missing_and_unauthorized_calls(){
+        let mut r=resolver(&[("a","import b;"),("b","import a;"),("lib","fn f() -> int {return 1;}"),("bad","print(1);")]);
+        for s in ["import a;","import missing;","import lib; print(lib.missing());","print(lib.f());","import bad;","import lib; import lib;","{import lib;}"]{
+            assert!(compile(s,&mut r,Limits::default()).is_err(),"{s}");
+        }
+        assert!(compile("import lib;",&mut r,Limits{modules:0,..Limits::default()}).is_err());
+    }
+}

@@ -60,6 +60,7 @@ impl<'a> Compiler<'a> {
     fn stmt(&mut self, s: &Stmt) -> Result<(), Diagnostic> {
         use Instruction::*;
         match &s.kind {
+            StmtKind::Import(..) => return Err(Diagnostic::new(s.span,"import requires module loader and module scope")),
             StmtKind::Function(..) => return Err(Diagnostic::new(s.span,"functions must be declared at module scope")),
             StmtKind::Return(e) => {
                 let target=self.result.ok_or_else(||Diagnostic::new(s.span,"return outside function"))?;

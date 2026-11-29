@@ -23,3 +23,6 @@ jobs:
       - run: cargo run -p pyc-cli -- exec functions.pycb
       - run: cargo run -p pyc-cli -- build-opt examples/functions.pyc optimized.pycb
       - run: cargo run -p pyc-cli -- exec optimized.pycb
+      - run: cargo run -p pyc-cli -- run examples/modules/main.pyc
+      - run: cargo run -p pyc-cli -- build-opt examples/modules/main.pyc modules.pycb
+      - run: cargo run -p pyc-cli -- exec modules.pycb

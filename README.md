@@ -36,3 +36,6 @@ Module-scope functions have typed parameters and returns, forward calls, recursi
 
 ## Optimization and embedding
 `build-opt` enables the optional constant-folding pipeline. Each pass produces re-verified bytecode. The optimizer shares checked scalar semantics with the VM and leaves faulting operations intact. Optimized execution may consume fewer fuel units; the fuel budget measures actual instructions rather than source operations. Embedders can use `vm::execute_to` with a custom `OutputSink` for streaming or rejecting output while preserving output limits. No ambient native FFI is exposed.
+
+## Modules
+`import math; print(math.square(9));` loads `math.pyc` from the entry source directory. Libraries contain only imports and functions; all functions are exported. The host can replace module loading via `modules::ModuleResolver`; the library performs no implicit I/O. Imports are linked statically into one verified binary, including transitive dependencies. Cycles, missing imports, undeclared qualified calls, duplicate names and excessive source/depth are rejected. Stdin compilation does not resolve modules.

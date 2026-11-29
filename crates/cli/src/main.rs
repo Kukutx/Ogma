@@ -8,6 +8,17 @@ fn read(path:&str,max:usize)->Result<Vec<u8>,Box<dyn std::error::Error>>{
     let mut bytes=Vec::new();reader.take((max+1) as u64).read_to_end(&mut bytes)?;
     if bytes.len()>max{return Err("input size limit exceeded".into());}Ok(bytes)
 }
+struct DirectoryResolver{root:std::path::PathBuf}
+impl pycompiler::modules::ModuleResolver for DirectoryResolver{
+    fn load(&mut self,name:&str)->Result<String,String>{
+        let path=self.root.join(format!("{name}.pyc"));
+        // Canonical containment prevents symlinks from escaping the project directory.
+        let path=path.canonicalize().map_err(|e|e.to_string())?;
+        if !path.starts_with(&self.root){return Err("module outside project directory".into());}
+        let p=path.to_str().ok_or("non-UTF8 module path")?;
+        String::from_utf8(read(p,pycompiler::MAX_SOURCE_BYTES).map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+    }
+}
 fn entry()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().skip(1).collect();
     let command=args.first().ok_or("usage: pycompiler <check|emit|run|build|build-opt|exec> <file|-> [fuel|output]")?.as_str();
@@ -22,7 +33,14 @@ fn entry()->Result<(),Box<dyn std::error::Error>>{
     if !matches!(command,"check"|"emit"|"run"|"build"|"build-opt"){return Err("unknown command".into());}
     let bytes=read(path,pycompiler::MAX_SOURCE_BYTES)?;
     let source=std::str::from_utf8(&bytes)?;
-    let program=if command=="build-opt"{pycompiler::compile_optimized(source)?}else{pycompiler::compile(source)?};
+    let program=if path=="-"{
+        pycompiler::compile(source)?
+    }else{
+        let absolute=std::path::Path::new(path).canonicalize()?;
+        let root=absolute.parent().ok_or("missing source directory")?.to_owned();
+        pycompiler::modules::compile(source,&mut DirectoryResolver{root},Default::default())?
+    };
+    let program=if command=="build-opt"{pycompiler::optimizer::optimize(&program,&[&pycompiler::optimizer::ConstantFold],VerifyLimits::default())?}else{program};
     match command{
         "check" if args.len()==2=>println!("OK"),
         "emit" if args.len()==2=>print!("{}",TextBackend.emit(&program)?),
