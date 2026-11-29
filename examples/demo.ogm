@@ -1,4 +1,4 @@
-// OgmaLang: immutable bindings by default, explicit mutation.
+// Ogma: immutable bindings by default, explicit mutation.
 let mut count: int = 1
 let factor = 3.14
 print(count + factor)

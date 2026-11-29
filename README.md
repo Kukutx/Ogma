@@ -1,4 +1,4 @@
-# OgmaLang
+# Ogma
 A Rust-first embeddable language infrastructure, with a statically typed, expression-oriented language design.
 
 ## Build
@@ -65,4 +65,4 @@ Parser construction bounds total expression-tree depth, not merely individual ch
 
 Functions may return a final expression without a semicolon, or use a compact expression body (`fn square(x: int) -> int = x * x`). Conditional expressions (`let value = if ready { 1 } else { 0 }`) evaluate one branch and require identical branch types. Multiline parameter, argument and array lists accept trailing commas.
 
-OgmaLang is named after Ogma, associated in Irish mythology with speech and the ogham alphabet. Pattern matching supports exhaustive scalar dispatch with one subject evaluation, duplicate/unreachable arm diagnostics, and typed result joins. Mixed integer/float comparisons preserve exact ordering at the integer precision boundary; mixed arithmetic still promotes to float.
+Ogma is named after Ogma, associated in Irish mythology with speech and the ogham alphabet. Pattern matching supports exhaustive scalar dispatch with one subject evaluation, duplicate/unreachable arm diagnostics, and typed result joins. Mixed integer/float comparisons preserve exact ordering at the integer precision boundary; mixed arithmetic still promotes to float.

@@ -1,4 +1,4 @@
-# OgmaLang language reference
+# Ogma language reference
 
 The language is statically typed and embeddable. Its syntax takes inspiration from Rust and Go without claiming source compatibility.
 
