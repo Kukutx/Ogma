@@ -122,8 +122,8 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Unary(op, inner) => {
                 let t = self.expr(inner)?;
-                if !((*op == Op::Neg && numeric(t)) || (*op == Op::Not && t == Type::Bool)) { return Err(Diagnostic::new(e.span, "invalid unary operand")); }
-                self.emit(Unary(*op), e.span); t
+                let result=pyc_bytecode::types::unary(*op,t).ok_or_else(||Diagnostic::new(e.span,"invalid unary operand"))?;
+                self.emit(Unary(*op), e.span); result
             }
             ExprKind::Binary(op, a, b) if matches!(op, Op::And | Op::Or) => {
                 self.condition(a)?; let false_branch = self.emit(JumpFalse(0), a.span);
@@ -138,18 +138,10 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Binary(op, a, b) => {
                 let l = self.expr(a)?; let r = self.expr(b)?;
-                let both_num = numeric(l) && numeric(r);
-                let t = match op {
-                    Op::Add if l==Type::String && r==Type::String => Type::String,
-                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem if both_num => if l == Type::Float || r == Type::Float { Type::Float } else { Type::Int },
-                    Op::Eq | Op::Ne if both_num || l == r => Type::Bool,
-                    Op::Lt | Op::Le | Op::Gt | Op::Ge if both_num => Type::Bool,
-                    _ => return Err(Diagnostic::new(e.span, "incompatible binary operands")),
-                };
+                let t=pyc_bytecode::types::binary(*op,l,r).ok_or_else(||Diagnostic::new(e.span,"incompatible binary operands"))?;
                 self.emit(Binary(*op), e.span); t
             }
         };
         Ok(ty)
     }
 }
-fn numeric(t: Type) -> bool { matches!(t, Type::Int | Type::Float) }

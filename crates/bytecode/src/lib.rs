@@ -1,5 +1,7 @@
 pub mod codec;
 pub mod eval;
+pub mod types;
+mod verify;
 use pyc_diagnostics::{Diagnostic, Span};
 pub use pyc_syntax::parser::{Op, Value, Type, MAX_STRING_BYTES};
 #[derive(Debug, Clone)]
@@ -27,6 +29,7 @@ impl Program {
         let mut total = 0usize;
         let mut string_bytes=0usize;
         let mut max_stack = 0;
+        let mut work=verify::MAX_WORK;
         for (index, body) in bodies.iter().enumerate() {
             total = total.checked_add(body.code.len()).ok_or_else(|| Diagnostic::new(span, "instruction count overflow"))?;
             if total > limits.instructions || body.slots > limits.slots || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
@@ -38,11 +41,11 @@ impl Program {
                     if s.len()>MAX_STRING_BYTES || string_bytes>8*1024*1024 {return Err(Diagnostic::new(loc.span,"string constant limit exceeded"));}
                 }
             }
-            max_stack = max_stack.max(Self::verify_body(body, &bodies, limits)?);
+            max_stack = max_stack.max(Self::verify_body(body, &bodies, limits, &mut work)?);
         }
         Ok(Self { bodies, max_stack })
     }
-    fn verify_body(body: &Body, bodies: &[Body], limits: VerifyLimits) -> Result<usize, Diagnostic> {
+    fn verify_body(body: &Body, bodies: &[Body], limits: VerifyLimits, work:&mut usize) -> Result<usize, Diagnostic> {
         let code = &body.code;
         let slots = body.slots;
         // Validate even unreachable instructions; arbitrary callers may construct IR.
@@ -60,46 +63,7 @@ impl Program {
                 _ => {}
             }
         }
-        let mut heights = vec![None; code.len()];
-        let mut pending = vec![0];
-        heights[0] = Some(0usize);
-        let mut max_stack = 0;
-        while let Some(pc) = pending.pop() {
-            let loc = &code[pc];
-            let h = heights[pc].unwrap();
-            use Instruction::*;
-            let (pop, push) = match loc.instruction {
-                Push(_) | Load(_) => (0, 1),
-                Store(_) | Pop | Print | JumpFalse(_) => (1, 0),
-                Promote | Unary(_) => (1, 1),
-                Binary(_) => (2, 1),
-                Call(i) => (bodies[i].params.len(), 1),
-                Return => (1, 0),
-                Jump(_) | Halt | Trap => (0, 0),
-            };
-            let next_height = h.checked_sub(pop).and_then(|v| v.checked_add(push)).ok_or_else(|| Diagnostic::new(loc.span, "invalid stack effect"))?;
-            if next_height > limits.stack { return Err(Diagnostic::new(loc.span, "stack limit exceeded")); }
-            max_stack = max_stack.max(next_height);
-            if matches!(loc.instruction, Trap) { return Err(Diagnostic::new(loc.span, "reachable missing return")); }
-            if matches!(loc.instruction, Halt | Return) {
-                if next_height != 0 { return Err(Diagnostic::new(loc.span, "nonempty stack at termination")); }
-                continue;
-            }
-            let mut visit = |target: usize| -> Result<(), Diagnostic> {
-                let slot = heights.get_mut(target).ok_or_else(|| Diagnostic::new(loc.span, "control flow falls off program"))?;
-                match *slot {
-                    Some(old) if old != next_height => Err(Diagnostic::new(loc.span, "inconsistent stack height at join")),
-                    Some(_) => Ok(()),
-                    None => { *slot = Some(next_height); pending.push(target); Ok(()) }
-                }
-            };
-            match loc.instruction {
-                Jump(t) => visit(t)?,
-                JumpFalse(t) => { visit(t)?; visit(pc + 1)?; }
-                _ => visit(pc + 1)?,
-            }
-        }
-        Ok(max_stack)
+        verify::verify(body,bodies,limits,work)
     }
     pub fn instructions(&self) -> &[Located] { &self.bodies[0].code }
     pub fn slot_count(&self) -> usize { self.bodies[0].slots }
@@ -143,5 +107,39 @@ mod tests {
         assert!(p(&[Load(0), Pop, Halt]).is_err());
         assert!(p(&[Push(Value::Int(1)), Halt]).is_err());
         assert!(p(&[Push(Value::Int(1)), Pop, Halt]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod typed_tests{
+    use super::*;
+    fn code(ops:Vec<Instruction>)->Vec<Located>{ops.into_iter().map(|instruction|Located{instruction,span:Span{start:0,end:0}}).collect()}
+    fn p(ops:Vec<Instruction>,slots:usize)->Result<Program,Diagnostic>{Program::new(code(ops),slots,VerifyLimits::default())}
+    #[test]fn rejects_bad_types_and_uninitialized_loads(){
+        use Instruction::*;
+        assert!(p(vec![Push(Value::Bool(true)),Promote,Pop,Halt],0).is_err());
+        assert!(p(vec![Push(Value::Bool(true)),Push(Value::Int(1)),Binary(Op::Add),Pop,Halt],0).is_err());
+        assert!(p(vec![Push(Value::Int(1)),JumpFalse(2),Halt],0).is_err());
+        assert!(p(vec![Load(0),Pop,Halt],1).is_err());
+        assert!(p(vec![Push(Value::Bool(true)),JumpFalse(4),Push(Value::Int(1)),Store(0),Load(0),Pop,Halt],1).is_err());
+        assert!(p(vec![Push(Value::Bool(true)),JumpFalse(4),Push(Value::Int(1)),Jump(5),Push(Value::Bool(false)),Pop,Halt],0).is_err());
+    }
+    #[test]fn verifies_loop_fixed_point_and_calls(){
+        use Instruction::*;
+        let valid=vec![Push(Value::Int(1)),Store(0),Load(0),Pop,Push(Value::Bool(false)),JumpFalse(7),Jump(2),Halt];
+        assert!(p(valid,1).is_ok());
+        let entry=Body{name:"entry".into(),params:vec![],result:None,slots:0,code:code(vec![Push(Value::Bool(true)),Call(1),Pop,Halt])};
+        let callee=Body{name:"callee".into(),params:vec![Type::Int],result:Some(Type::Int),slots:1,code:code(vec![Load(0),Return])};
+        assert!(Program::module(vec![entry,callee.clone()],VerifyLimits::default()).is_err());
+        let entry=Body{name:"entry".into(),params:vec![],result:None,slots:0,code:code(vec![Push(Value::Int(1)),Call(1),Pop,Halt])};
+        let bad=Body{code:code(vec![Push(Value::Bool(true)),Return]),..callee};
+        assert!(Program::module(vec![entry,bad],VerifyLimits::default()).is_err());
+    }
+    #[test]fn rejects_excessive_analysis_state(){
+        use Instruction::*;
+        let mut ops=Vec::new();
+        for i in 0..140{ops.push(Jump(i+1));}
+        ops.push(Halt);
+        assert!(p(ops,65_536).unwrap_err().message.contains("analysis memory"));
     }
 }

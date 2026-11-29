@@ -42,3 +42,5 @@ Module-scope functions have typed parameters and returns, forward calls, recursi
 
 ## Strings
 The `string` type supports immutable UTF-8 values, escaped literals, typed parameters/returns, concatenation and equality. Values share reference-counted backing storage. Individual strings are bounded to 64 KiB, program string constants to 8 MiB, and runtime concatenation/output have separate byte budgets. The binary format is now v2; v1 files must be rebuilt from source. String operations are intentionally not constant-folded, preserving their allocation budget semantics.
+
+Bytecode verification now includes bounded basic-block type analysis, exact operand-stack type joins, definite initialization of locals, and call/return signature checks. Compiler and verifier share operator signatures. V2 wire encoding is unchanged; malformed artifacts previously rejected only at runtime may now be rejected at load time.
