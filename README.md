@@ -33,3 +33,6 @@ Module-scope functions have typed parameters and returns, forward calls, recursi
 
 ## Portable artifacts
 `cargo run -p pyc-cli -- build examples/functions.pyc functions.pycb` writes a new module; `cargo run -p pyc-cli -- exec functions.pycb` loads, verifies and executes it without the source. Existing output files are not overwritten. The module format has explicit magic/version, little-endian fields and bounded decoding.
+
+## Optimization and embedding
+`build-opt` enables the optional constant-folding pipeline. Each pass produces re-verified bytecode. The optimizer shares checked scalar semantics with the VM and leaves faulting operations intact. Optimized execution may consume fewer fuel units; the fuel budget measures actual instructions rather than source operations. Embedders can use `vm::execute_to` with a custom `OutputSink` for streaming or rejecting output while preserving output limits. No ambient native FFI is exposed.

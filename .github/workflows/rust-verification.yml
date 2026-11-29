@@ -21,3 +21,5 @@ jobs:
       - run: cargo run -p pyc-cli -- run examples/demo.pyc
       - run: cargo run -p pyc-cli -- build examples/functions.pyc functions.pycb
       - run: cargo run -p pyc-cli -- exec functions.pycb
+      - run: cargo run -p pyc-cli -- build-opt examples/functions.pyc optimized.pycb
+      - run: cargo run -p pyc-cli -- exec optimized.pycb

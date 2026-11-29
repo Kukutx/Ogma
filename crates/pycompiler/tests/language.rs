@@ -65,3 +65,30 @@ fn portable_module_roundtrip_and_malformed_input(){
     let mut bad=bytes.clone();bad.push(0);assert!(codec::decode(&bad,VerifyLimits::default()).is_err());
     assert!(codec::decode(&bytes,VerifyLimits{instructions:1,..Default::default()}).is_err());
 }
+
+#[test]
+fn optimization_preserves_results_and_faults(){
+    let source="fn calc(n: int) -> int {while n > 0 {n = n - (1+0);} if n == 0 {return (2+3)*(4+5);} return 0;} print(calc(3)); print(!(true)); print(1+2.5);";
+    let plain=compile(source).unwrap();let opt=pycompiler::compile_optimized(source).unwrap();
+    let a=pycompiler::vm::execute(&plain,1000).unwrap();
+    let b=pycompiler::vm::execute(&opt,1000).unwrap();
+    assert_eq!(a.output,b.output);assert!(b.steps<a.steps);
+    let count=|p:&pycompiler::bytecode::Program|p.bodies().iter().map(|b|b.code.len()).sum::<usize>();
+    assert!(count(&opt)<count(&plain));
+    for s in ["print(1/0);","print(9223372036854775807+1);","print(false && (1/0==0));"]{
+        let a=pycompiler::vm::execute(&compile(s).unwrap(),100);
+        let b=pycompiler::vm::execute(&pycompiler::compile_optimized(s).unwrap(),100);
+        match (a,b){(Ok(a),Ok(b))=>assert_eq!(a.output,b.output),(Err(a),Err(b))=>assert_eq!(a,b),_=>panic!("optimization changed semantics")}
+    }
+}
+#[test]
+fn host_output_is_bounded_and_fallible(){
+    use pycompiler::vm::{Limits,OutputSink,execute_to};
+    struct Sink{n:usize}
+    impl OutputSink for Sink{fn emit(&mut self,_:Value)->Result<(),String>{self.n+=1;Ok(())}}
+    let p=compile("print(1);print(2);").unwrap();let mut sink=Sink{n:0};
+    assert!(execute_to(&p,Limits{output_values:1,..Default::default()},&mut sink).is_err());assert_eq!(sink.n,1);
+    struct Reject;
+    impl OutputSink for Reject{fn emit(&mut self,_:Value)->Result<(),String>{Err("denied".into())}}
+    assert!(execute_to(&p,Limits::default(),&mut Reject).unwrap_err().message.contains("denied"));
+}

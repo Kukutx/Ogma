@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/diagnostics", "crates/syntax", "crates/bytecode", "crates/compiler", "crates/runtime", "crates/pycompiler", "crates/cli"]
+members = ["crates/diagnostics", "crates/syntax", "crates/bytecode", "crates/compiler", "crates/optimizer", "crates/runtime", "crates/pycompiler", "crates/cli"]
 default-members = ["crates/pycompiler", "crates/cli"]
 resolver = "2"
 

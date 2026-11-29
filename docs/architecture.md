@@ -8,3 +8,5 @@ Current design decisions: single-threaded stack VM, in-memory instructions and v
 Implemented: module-scope typed functions, per-body verification, bounded explicit call frames, forward calls and recursion. Module imports and closures remain future work.
 
 Binary format v1: 8-byte magic/version, u32 body count, each body has length-prefixed UTF-8 name, parameter types, optional return type, slot/instruction counts, then fixed 17-byte instructions (u8 opcode, u64 operand, u32 span start/end). Decode rejects malformed or oversized inputs and re-runs Program verification. There is no signature/authentication layer; loading is not permission to execute trusted native code.
+
+The optimizer is a separate crate with a Pass interface, initially a basic-block-aware constant folder. Jump targets are remapped and each transformed module reverified; faulting operations are not folded. Runtime and optimizer share scalar arithmetic in bytecode::eval. The host output capability is fallible and budgeted; hosts must account for their own side effects and resource usage. Optimization can change instruction/fuel counts. Native FFI and other host capabilities remain unimplemented.
