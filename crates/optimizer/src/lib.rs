@@ -6,10 +6,14 @@ pub trait Pass {
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>;
 }
 pub fn optimize(program:&Program,passes:&[&dyn Pass],limits:VerifyLimits)->Result<Program,Diagnostic>{
-    let mut current=program.clone();
-    for pass in passes{current=pass.transform(&current,limits)?;}
-    // Also enforce the requested limits for an empty pipeline.
-    Program::module(current.bodies().to_vec(),limits)
+    // The Pass trait permits custom implementations using different limits.
+    // Reverify each result before exposing it to the next pass.
+    let mut current=Program::module(program.bodies().to_vec(),limits)?;
+    for pass in passes{
+        let transformed=pass.transform(&current,limits)?;
+        current=Program::module(transformed.bodies().to_vec(),limits)?;
+    }
+    Ok(current)
 }
 #[derive(Default)]
 pub struct ConstantFold;
@@ -93,4 +97,39 @@ fn simplify(body:&Body)->Result<Body,Diagnostic>{
 /// Single default pipeline shared by library and CLI.
 pub fn optimize_default(program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
     optimize(program,&[&ConstantFold,&ControlFlowSimplify],limits)
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use ogma_bytecode::Value;
+    use ogma_diagnostics::Span;
+    fn program(count:usize)->Program{
+        let span=Span{start:0,end:0};
+        let mut code=Vec::new();
+        for _ in 0..count{
+            code.push(Located{instruction:Instruction::Push(Value::Int(1)),span});
+            code.push(Located{instruction:Instruction::Pop,span});
+        }
+        code.push(Located{instruction:Instruction::Halt,span});
+        Program::new(code,0,VerifyLimits::default()).unwrap()
+    }
+    struct Expand;
+    impl Pass for Expand{
+        fn name(&self)->&str{"expand"}
+        fn transform(&self,_:&Program,_:VerifyLimits)->Result<Program,Diagnostic>{Ok(program(4))}
+    }
+    struct Observe<'a>(&'a std::cell::Cell<bool>);
+    impl Pass for Observe<'_>{
+        fn name(&self)->&str{"observe"}
+        fn transform(&self,p:&Program,_:VerifyLimits)->Result<Program,Diagnostic>{self.0.set(true);Ok(p.clone())}
+    }
+    #[test]fn invalid_intermediate_never_reaches_next_pass(){
+        let seen=std::cell::Cell::new(false);
+        let limits=VerifyLimits{instructions:3,..VerifyLimits::default()};
+        assert!(optimize(&program(1),&[&Expand,&Observe(&seen)],limits).is_err());
+        assert!(!seen.get());
+        assert!(optimize(&program(4),&[],limits).is_err());
+    }
 }
