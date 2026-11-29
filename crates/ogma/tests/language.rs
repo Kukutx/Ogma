@@ -405,3 +405,24 @@ fn lexical_slots_are_recycled_without_aliasing_live_values_or_types(){
     assert_eq!(vm::execute(&p,1000).unwrap().output,vec![Value::Int(7),Value::Int(8),Value::Int(9),Value::Int(10)]);
     assert_eq!(codec::encode(&p).unwrap(),codec::encode(&compile(source).unwrap()).unwrap());
 }
+
+#[test]
+fn arrays_validate_scalar_invariants_and_cache_logical_resource_costs(){
+    use ogma::{bytecode::{Array,Scalar,Type,HostSignature,MAX_STRING_BYTES},vm::{self,Limits,host::Registry}};
+    assert!(Array::new(Scalar::Float,vec![Value::Float(f64::INFINITY)]).unwrap_err().contains("non-finite"));
+    assert!(Array::new(Scalar::String,vec![Value::String("x".repeat(MAX_STRING_BYTES+1).into())]).is_err());
+    assert!(Array::new(Scalar::String,vec![Value::Int(1)]).is_err());
+    let shared:std::sync::Arc<str>="abc".into();
+    let a=Array::new(Scalar::String,vec![Value::String(shared.clone()),Value::String(shared)]).unwrap();
+    assert_eq!(a.string_bytes(),6);
+    assert_eq!(Value::Array(a.clone()).string_bytes(),6);
+    let p=compile("extern fn strings()->string[]; let a=strings(); print(a); print(a);").unwrap();
+    let mut host=Registry::new();
+    host.register(HostSignature{name:"strings".into(),params:vec![],result:Type::Array(Scalar::String)},move |_|Ok(Value::Array(a.clone()))).unwrap();
+    let mut out=Vec::new();
+    let limits=Limits{string_alloc_bytes:6,output_bytes:11,..Limits::default()};
+    let e=vm::execute_with_host(&p,limits,&mut out,&mut host).unwrap_err();
+    assert!(e.message.contains("output byte limit"));assert_eq!(out.len(),1);
+    let limits=Limits{string_alloc_bytes:5,..Limits::default()};
+    assert!(vm::execute_with_host(&p,limits,&mut Vec::new(),&mut host).unwrap_err().message.contains("allocation budget"));
+}

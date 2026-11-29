@@ -13,21 +13,34 @@ impl Type{
 }
 pub const MAX_ARRAY_ELEMENTS:usize=1024;
 #[derive(Debug,Clone,PartialEq)]
-pub struct Array{element:Scalar,values:std::sync::Arc<[Value]>}
+pub struct Array{element:Scalar,values:std::sync::Arc<[Value]>,string_bytes:usize}
 impl Array{
     pub fn new(element:Scalar,values:Vec<Value>)->Result<Self,&'static str>{
         if values.len()>MAX_ARRAY_ELEMENTS{return Err("array length limit exceeded");}
-        if values.iter().any(|v|v.ty()!=element.ty()){return Err("array element type mismatch");}
-        Ok(Self{element,values:values.into()})
+        let mut string_bytes=0usize;
+        for value in &values{
+            if value.ty()!=element.ty(){return Err("array element type mismatch");}
+            match value{
+                Value::Float(x) if !x.is_finite()=>return Err("non-finite array element"),
+                Value::String(s)=>{
+                    if s.len()>MAX_STRING_BYTES{return Err("array string too large");}
+                    string_bytes=string_bytes.checked_add(s.len()).ok_or("array string size overflow")?;
+                }
+                _=>{}
+            }
+        }
+        Ok(Self{element,values:values.into(),string_bytes})
     }
     pub fn element(&self)->Scalar{self.element}
     pub fn values(&self)->&[Value]{&self.values}
+    /// Cached logical string size, counting repeated elements separately.
+    pub fn string_bytes(&self)->usize{self.string_bytes}
 }
 pub const MAX_STRING_BYTES: usize = 65_536;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value { Int(i64), Float(f64), Bool(bool), Char(char), String(std::sync::Arc<str>), Array(Array) }
 impl Value {
-    pub fn string_bytes(&self)->usize { match self{Self::String(s)=>s.len(),Self::Array(a)=>a.values().iter().map(Value::string_bytes).sum(),_=>0} }
+    pub fn string_bytes(&self)->usize { match self{Self::String(s)=>s.len(),Self::Array(a)=>a.string_bytes(),_=>0} }
     pub fn ty(&self) -> Type { match self { Self::Int(_) => Type::Int, Self::Float(_) => Type::Float, Self::Bool(_) => Type::Bool, Self::Char(_) => Type::Char, Self::String(_) => Type::String, Self::Array(a)=>Type::Array(a.element()) } }
 }
 impl std::fmt::Display for Value {

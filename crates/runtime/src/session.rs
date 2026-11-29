@@ -108,8 +108,9 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 let value=self.stack.pop().ok_or_else(||err("stack underflow"))?;
                 let elements=if let Value::Array(a)=&value{a.values().len()}else{0};
                 let next_elements=charge(self.metrics.output_array_elements,elements,self.limits.output_array_elements).ok_or_else(||err("output array element limit exceeded"))?;
-                let next_bytes=charge(self.metrics.output_string_bytes,value.string_bytes(),self.limits.output_bytes).ok_or_else(||err("output byte limit exceeded"))?;
-                let cost=elements.checked_add(value.string_bytes()).ok_or_else(||err("output work overflow"))?;
+                let bytes=value.string_bytes();
+                let next_bytes=charge(self.metrics.output_string_bytes,bytes,self.limits.output_bytes).ok_or_else(||err("output byte limit exceeded"))?;
+                let cost=elements.checked_add(bytes).ok_or_else(||err("output work overflow"))?;
                 self.metrics.work=charge(self.metrics.work,cost,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 self.sink.emit(value).map_err(|message|Diagnostic::new(loc.span,format!("host output: {message}")))?;
                 self.metrics.output_values+=1;self.metrics.output_array_elements=next_elements;self.metrics.output_string_bytes=next_bytes;
