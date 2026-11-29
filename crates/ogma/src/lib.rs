@@ -17,3 +17,4 @@ pub fn compile_optimized(source:&str)->Result<bytecode::Program,Diagnostic>{
     optimizer::optimize_default(&compile(source)?,bytecode::VerifyLimits::default())
 }
 pub mod modules;
+pub mod source_map;

@@ -3,6 +3,7 @@
 use crate::{Diagnostic,Span,MAX_SOURCE_BYTES,lexer,parser,compiler,bytecode};
 use parser::{Stmt,StmtKind,Expr,ExprKind};
 use std::collections::{BTreeMap,BTreeSet};
+use crate::source_map::SourceMap;
 
 pub trait ModuleResolver {
     /// Resolve a validated single-component module identifier.
@@ -11,22 +12,24 @@ pub trait ModuleResolver {
 #[derive(Debug,Clone,Copy)]
 pub struct Limits{pub modules:usize,pub total_source_bytes:usize,pub depth:usize}
 impl Default for Limits{fn default()->Self{Self{modules:128,total_source_bytes:4*MAX_SOURCE_BYTES,depth:32}}}
-struct Unit{ast:Vec<Stmt>,imports:BTreeSet<String>,functions:BTreeSet<String>,height:usize}
+struct Unit{ast:Vec<Stmt>,imports:BTreeMap<String,Span>,functions:BTreeSet<String>,height:usize}
 fn error(span:Span,module:&str,message:impl std::fmt::Display)->Diagnostic{Diagnostic::new(span,format!("module {module}: {message}"))}
 fn valid_name(s:&str)->bool{
     let mut b=s.bytes();
     b.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&b.all(|c|c.is_ascii_alphanumeric()||c==b'_')&&s.len()<=128
 }
-fn parse_unit(name:&str,source:&str,library:bool)->Result<Unit,Diagnostic>{
-    let zero=Span{start:0,end:0};
-    if source.len()>MAX_SOURCE_BYTES{return Err(error(zero,name,"source size limit exceeded"));}
-    let wrap=|e:Diagnostic|error(e.span,name,e.message);
-    let mut ast=parser::parse(lexer::lex(source).map_err(wrap)?).map_err(wrap)?;
-    let mut imports=BTreeSet::new();let mut functions=BTreeSet::new();
+fn parse_unit(name:&str,source:&str,library:bool,map:&mut SourceMap,origin:Span)->Result<Unit,Diagnostic>{
+    if source.len()>MAX_SOURCE_BYTES{return Err(error(origin,name,"source size limit exceeded"));}
+    let base=map.add(name,source)?;
+    let shift=|span:Span|Span{start:base+span.start,end:base+span.end};
+    let mut tokens=lexer::lex(source).map_err(|e|error(shift(e.span),name,e.message))?;
+    for token in &mut tokens{token.span=shift(token.span);}
+    let mut ast=parser::parse(tokens).map_err(|e|error(e.span,name,e.message))?;
+    let mut imports=BTreeMap::new();let mut functions=BTreeSet::new();
     for s in &ast{
         match &s.kind{
             StmtKind::Import(n)=>{
-                if !valid_name(n)||!imports.insert(n.clone()){return Err(error(s.span,name,"invalid or duplicate import"));}
+                if !valid_name(n)||imports.insert(n.clone(),s.span).is_some(){return Err(error(s.span,name,"invalid or duplicate import"));}
             }
             StmtKind::Function(n,..)|StmtKind::External(n,..)=>{
                 if !functions.insert(n.clone()){return Err(error(s.span,name,"duplicate function"));}
@@ -38,10 +41,9 @@ fn parse_unit(name:&str,source:&str,library:bool)->Result<Unit,Diagnostic>{
     ast.retain(|s|!matches!(s.kind,StmtKind::Import(_)));
     Ok(Unit{ast,imports,functions,height:1})
 }
-struct Loader<'a,R:?Sized>{resolver:&'a mut R,limits:Limits,units:BTreeMap<String,Unit>,active:BTreeSet<String>,bytes:usize}
+struct Loader<'a,R:?Sized>{resolver:&'a mut R,limits:Limits,units:BTreeMap<String,Unit>,active:BTreeSet<String>,bytes:usize,map:&'a mut SourceMap}
 impl<R:ModuleResolver+?Sized> Loader<'_,R>{
-    fn visit(&mut self,name:&str,depth:usize)->Result<usize,Diagnostic>{
-        let span=Span{start:0,end:0};
+    fn visit(&mut self,name:&str,depth:usize,span:Span)->Result<usize,Diagnostic>{
         if self.active.contains(name){return Err(error(span,name,"cyclic import"));}
         let max_depth=self.limits.depth.min(128);
         if depth>max_depth{return Err(error(span,name,"module count or depth limit exceeded"));}
@@ -56,20 +58,32 @@ impl<R:ModuleResolver+?Sized> Loader<'_,R>{
         let source=self.resolver.load(name).map_err(|e|error(span,name,e))?;
         self.bytes=self.bytes.checked_add(source.len()).ok_or_else(||error(span,name,"source size overflow"))?;
         if self.bytes>self.limits.total_source_bytes{return Err(error(span,name,"aggregate source limit exceeded"));}
-        let mut unit=parse_unit(name,&source,true)?;
+        let mut unit=parse_unit(name,&source,true,self.map,span)?;
         self.active.insert(name.to_owned());
-        for dep in &unit.imports{unit.height=unit.height.max(1+self.visit(dep,depth+1)?);}
+        for (dep,span) in &unit.imports{unit.height=unit.height.max(1+self.visit(dep,depth+1,*span)?);}
         self.active.remove(name);let height=unit.height;self.units.insert(name.to_owned(),unit);Ok(height)
     }
 }
 /// Links imported function namespaces at AST level, then invokes the normal typed compiler.
 /// Libraries have no initialization code or global state.
 pub fn compile<R:ModuleResolver+?Sized>(entry:&str,resolver:&mut R,limits:Limits)->Result<bytecode::Program,Diagnostic>{
+    compile_with_sources("<entry>",entry,resolver,limits).map(|(program,_)|program)
+}
+/// Compile linked source with a map that also resolves runtime diagnostics.
+/// Source identities and offsets are deterministic for the same import graph.
+pub fn compile_with_sources<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&mut R,limits:Limits)->Result<(bytecode::Program,SourceMap),Diagnostic>{
+    let mut map=SourceMap::default();
+    match compile_inner(entry_name,entry,resolver,limits,&mut map){
+        Ok(program)=>Ok((program,map)),
+        Err(e)=>Err(map.annotate(e)),
+    }
+}
+fn compile_inner<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&mut R,limits:Limits,map:&mut SourceMap)->Result<bytecode::Program,Diagnostic>{
     let span=Span{start:0,end:0};
-    if entry.len()>limits.total_source_bytes{return Err(error(span,"<entry>","aggregate source limit exceeded"));}
-    let mut root=parse_unit("<entry>",entry,false)?;
-    let mut loader=Loader{resolver,limits,units:BTreeMap::new(),active:BTreeSet::new(),bytes:entry.len()};
-    for dep in &root.imports{loader.visit(dep,1)?;}
+    if entry.len()>limits.total_source_bytes{return Err(error(span,entry_name,"aggregate source limit exceeded"));}
+    let mut root=parse_unit(entry_name,entry,false,map,span)?;
+    let mut loader=Loader{resolver,limits,units:BTreeMap::new(),active:BTreeSet::new(),bytes:entry.len(),map};
+    for (dep,span) in &root.imports{loader.visit(dep,1,*span)?;}
     let exports:BTreeMap<String,BTreeSet<String>>=loader.units.iter().map(|(n,u)|(n.clone(),u.functions.clone())).collect();
     rewrite_unit("",&mut root,&exports)?;
     let mut linked=root.ast;
@@ -88,13 +102,13 @@ fn rewrite_unit(name:&str,unit:&mut Unit,exports:&BTreeMap<String,BTreeSet<Strin
     }
     Ok(())
 }
-struct Namespace<'a>{name:&'a str,imports:&'a BTreeSet<String>,local:&'a BTreeSet<String>,exports:&'a BTreeMap<String,BTreeSet<String>>}
+struct Namespace<'a>{name:&'a str,imports:&'a BTreeMap<String,Span>,local:&'a BTreeSet<String>,exports:&'a BTreeMap<String,BTreeSet<String>>}
 impl Namespace<'_>{
     fn expr(&self,e:&mut Expr)->Result<(),Diagnostic>{
         match &mut e.kind{
             ExprKind::Call(n,args)=>{
                 if let Some((module,function))=n.split_once('.'){
-                    if !self.imports.contains(module){return Err(error(e.span,self.name,format!("module {module} not imported")));}
+                    if !self.imports.contains_key(module){return Err(error(e.span,self.name,format!("module {module} not imported")));}
                     if !self.exports.get(module).is_some_and(|f|f.contains(function)){return Err(error(e.span,self.name,format!("unknown export {n}")));}
                 }else if self.local.contains(n){
                     if !self.name.is_empty(){*n=format!("{}.{n}",self.name);}
@@ -142,6 +156,27 @@ mod tests{
         assert_eq!(vm::execute(&p,1000).unwrap().output,vec![Value::Int(7),Value::Int(4),Value::Int(100)]);
         let p2=compile("import math; import helper; fn inc(n: int) -> int {return 100;} print(math.twice(3)); print(helper.inc(3)); print(inc(3));",&mut r,Limits::default()).unwrap();
         assert_eq!(bytecode::codec::encode(&p).unwrap(),bytecode::codec::encode(&p2).unwrap());
+    }
+    #[test]fn linked_diagnostics_identify_the_original_source(){
+        let entry="import lib;\nprint(lib.bad());";
+        let mut r=resolver(&[("lib","\nfn bad()->int = unknown;")]);
+        let e=compile_with_sources("main.ogm",entry,&mut r,Limits::default()).unwrap_err();
+        assert!(e.message.contains("lib:2:17:"),"{}",e.message);
+        let mut r=resolver(&[("lib","\nfn bad()->int = @;")]);
+        let e=compile_with_sources("main.ogm",entry,&mut r,Limits::default()).unwrap_err();
+        assert!(e.message.contains("lib:2:17:"),"{}",e.message);
+        let mut r=resolver(&[("lib","\nimport missing;\nfn bad()->int = 1;")]);
+        let e=compile_with_sources("main.ogm",entry,&mut r,Limits::default()).unwrap_err();
+        assert!(e.message.contains("lib:2:1:"),"{}",e.message);
+        let mut r=resolver(&[("lib","\nfn bad()->int = 1 / 0;")]);
+        let (p,map)=compile_with_sources("main.ogm",entry,&mut r,Limits::default()).unwrap();
+        let e=vm::execute(&p,1000).unwrap_err();
+        let loc=map.locate(e.span).unwrap();
+        assert_eq!((loc.source,loc.line,loc.byte_column),("lib",2,17));
+        assert!(map.annotate(e).message.contains("lib:2:17:"));
+        let p2=crate::optimizer::optimize_default(&p,bytecode::VerifyLimits::default()).unwrap();
+        let e=vm::execute(&p2,1000).unwrap_err();
+        assert_eq!(map.locate(e.span).unwrap().source,"lib");
     }
     #[test]fn cached_imports_still_count_toward_longest_path(){
         let mut r=resolver(&[("a","import c;"),("b","import a;"),("c","fn f() -> int = 1")]);

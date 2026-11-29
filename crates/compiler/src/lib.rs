@@ -22,7 +22,7 @@ pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
     }
     let mut entry = Compiler::new(&signatures,None);
     for stmt in stmts { if !matches!(stmt.kind,StmtKind::Function(..)|StmtKind::External(..)) { entry.stmt(stmt)?; } }
-    let span = stmts.last().map_or(Span { start:0,end:0 },|s|s.span);
+    let span = stmts.iter().rev().find(|s|!matches!(s.kind,StmtKind::Function(..)|StmtKind::External(..))).map_or(Span { start:0,end:0 },|s|s.span);
     entry.emit(Instruction::Halt,span);
     let mut bodies=vec![Body { name:"<entry>".into(),params:vec![],result:None,code:entry.code,slots:entry.slots }];
     for s in declarations {

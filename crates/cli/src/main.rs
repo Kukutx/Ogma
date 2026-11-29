@@ -33,18 +33,20 @@ fn entry()->Result<(),Box<dyn std::error::Error>>{
     if !matches!(command,"check"|"emit"|"run"|"build"|"build-opt"){return Err("unknown command".into());}
     let bytes=read(path,ogma::MAX_SOURCE_BYTES)?;
     let source=std::str::from_utf8(&bytes)?;
-    let program=if path=="-"{
-        ogma::compile(source)?
+    let (program,sources)=if path=="-"{
+        (ogma::compile(source)?,None)
     }else{
         let absolute=std::path::Path::new(path).canonicalize()?;
         let root=absolute.parent().ok_or("missing source directory")?.to_owned();
-        ogma::modules::compile(source,&mut DirectoryResolver{root},Default::default())?
+        let (program,map)=ogma::modules::compile_with_sources(path,source,&mut DirectoryResolver{root},Default::default())?;
+        (program,Some(map))
     };
-    let program=if command=="build-opt"{ogma::optimizer::optimize_default(&program,VerifyLimits::default())?}else{program};
+    let annotate=|e:ogma::Diagnostic|match &sources{Some(map)=>map.annotate(e),None=>e};
+    let program=if command=="build-opt"{ogma::optimizer::optimize_default(&program,VerifyLimits::default()).map_err(annotate)?}else{program};
     match command{
         "check" if args.len()==2=>println!("OK"),
         "emit" if args.len()==2=>print!("{}",TextBackend.emit(&program)?),
-        "run"=>{let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);for value in ogma::vm::execute(&program,fuel)?.output{println!("{value}");}},
+        "run"=>{let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);for value in ogma::vm::execute(&program,fuel).map_err(annotate)?.output{println!("{value}");}},
         "build"|"build-opt"=>{let output=args.get(2).ok_or("missing output module path")?;let artifact=codec::encode(&program)?;
             // Avoid overwriting an existing file, including the input source.
             use std::io::Write;
