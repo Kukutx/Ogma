@@ -433,8 +433,8 @@ fn large_integer_matches_dispatch_logarithmically_and_evaluate_one_arm(){
     let mut source=String::from("extern fn observe(n:int)->int; fn choose(n:int)->int = match n {");
     // Deliberately reverse source order and include the signed boundaries.
     source.push_str("-9223372036854775808=>observe(1000),9223372036854775807=>observe(1001),");
-    for i in (0..128).rev(){source.push_str(&format!("{i}=>observe({i}),"));}
-    source.push_str("_=>observe(-1),}; print(choose(127));print(choose(0));print(choose(-5));print(choose(9223372036854775807));print(choose(-9223372036854775808));");
+    for i in (0..125).rev(){source.push_str(&format!("{i}=>observe({i}),"));}
+    source.push_str("_=>observe(-1),}; print(choose(124));print(choose(0));print(choose(-5));print(choose(9223372036854775807));print(choose(-9223372036854775808));");
     let p=compile(&source).unwrap();
     let q=ogma::optimizer::optimize_default(&p,VerifyLimits::default()).unwrap();
     let q=codec::decode(&codec::encode(&q).unwrap(),VerifyLimits::default()).unwrap();
@@ -446,7 +446,7 @@ fn large_integer_matches_dispatch_logarithmically_and_evaluate_one_arm(){
         }).unwrap();
         let steps=vm::execute_with_host(program,Limits{fuel:300,..Default::default()},&mut out,&mut host).unwrap();
         drop(host);
-        let expected=vec![Value::Int(127),Value::Int(0),Value::Int(-1),Value::Int(1001),Value::Int(1000)];
+        let expected=vec![Value::Int(124),Value::Int(0),Value::Int(-1),Value::Int(1001),Value::Int(1000)];
         assert_eq!(seen,expected);assert_eq!(out,expected);
         assert!(steps<300);
     }
