@@ -4,20 +4,25 @@ use pyc_bytecode::{Instruction, Program, Op, Value};
 #[derive(Debug, PartialEq)]
 pub struct Outcome { pub output: Vec<Value>, pub steps: u64 }
 #[derive(Debug, Clone, Copy)]
-pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize }
-impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096 } } }
+pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize }
+impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128 } } }
 pub fn execute(program: &Program, fuel: u64) -> Result<Outcome, Diagnostic> {
     execute_with_limits(program, Limits { fuel, ..Limits::default() })
 }
 pub fn execute_with_limits(program: &Program, limits: Limits) -> Result<Outcome, Diagnostic> {
     if program.slot_count() > limits.slots || program.max_stack() > limits.stack { return Err(Diagnostic::new(Span { start: 0, end: 0 }, "runtime memory limits exceeded")); }
+    struct Frame { body: usize, pc: usize, slots: Vec<Option<Value>>, base: usize }
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut body = 0usize;
+    let mut base = 0usize;
+    let mut total_slots = program.slot_count();
     let mut pc = 0usize;
     let mut slots = vec![None; program.slot_count()];
     let mut stack = Vec::with_capacity(program.max_stack());
     let mut output = Vec::new();
     let mut steps = 0;
     loop {
-        let loc = program.instructions().get(pc).ok_or_else(|| Diagnostic::new(Span { start: 0, end: 0 }, "instruction pointer out of range"))?;
+        let loc = program.bodies()[body].code.get(pc).ok_or_else(|| Diagnostic::new(Span { start: 0, end: 0 }, "instruction pointer out of range"))?;
         let err = |s: &str| Diagnostic::new(loc.span, s);
         if steps >= limits.fuel { return Err(err("instruction budget exhausted")); }
         steps += 1; pc += 1;
@@ -49,8 +54,30 @@ pub fn execute_with_limits(program: &Program, limits: Limits) -> Result<Outcome,
                 if output.len() >= limits.output_values { return Err(err("output limit exceeded")); }
                 output.push(stack.pop().ok_or_else(|| err("stack underflow"))?);
             }
+            Call(target) => {
+                let callee=&program.bodies()[target];
+                if frames.len() >= limits.call_depth { return Err(err("call depth limit exceeded")); }
+                let new_total=total_slots.checked_add(callee.slots).ok_or_else(||err("slot limit exceeded"))?;
+                if new_total>limits.slots {return Err(err("slot limit exceeded"));}
+                let argc=callee.params.len();
+                let arg_base=stack.len().checked_sub(argc).filter(|i|*i>=base).ok_or_else(||err("argument stack underflow"))?;
+                if stack[arg_base..].iter().zip(&callee.params).any(|(v,t)|v.ty()!=*t) {return Err(err("argument type mismatch"));}
+                let mut next=vec![None;callee.slots];
+                for (i,value) in stack.drain(arg_base..).enumerate() {next[i]=Some(value);}
+                frames.push(Frame{body,pc,slots,base});
+                slots=next; total_slots=new_total; body=target; base=arg_base; pc=0;
+            }
+            Return => {
+                let value=stack.pop().ok_or_else(||err("missing return value"))?;
+                if stack.len()!=base || Some(value.ty())!=program.bodies()[body].result {return Err(err("invalid return value"));}
+                total_slots-=slots.len();
+                let caller=frames.pop().ok_or_else(||err("return without caller"))?;
+                body=caller.body; pc=caller.pc; slots=caller.slots; base=caller.base; stack.push(value);
+            }
+            Trap => return Err(err("missing return")),
             Halt => return Ok(Outcome { output, steps }),
         }
+        if stack.len()>limits.stack {return Err(err("operand stack limit exceeded"));}
     }
 }
 fn binary(op: Op, a: Value, b: Value) -> Result<Value, &'static str> {

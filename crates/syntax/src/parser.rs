@@ -18,12 +18,13 @@ pub enum Op { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Neg, Not
 #[derive(Debug, Clone)]
 pub struct Expr { pub kind: ExprKind, pub span: Span }
 #[derive(Debug, Clone)]
-pub enum ExprKind { Literal(Value), Name(String), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
+pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
 #[derive(Debug, Clone)]
 pub struct Stmt { pub kind: StmtKind, pub span: Span }
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Declare(Option<Type>, String, Option<Expr>), Assign(String, Expr), Print(Expr), Expr(Expr),
+    Function(String, Vec<(String, Type)>, Type, Box<Stmt>), Return(Expr),
     Block(Vec<Stmt>), If(Expr, Box<Stmt>, Option<Box<Stmt>>), While(Expr, Box<Stmt>),
 }
 pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
@@ -63,10 +64,34 @@ impl Parser {
         let end = self.next().span.end;
         Ok(Stmt { kind: StmtKind::Block(stmts), span: Span { start, end } })
     }
+    fn name(&mut self) -> Result<String, Diagnostic> {
+        let t = self.next();
+        if let Kind::Ident(n) = t.kind { Ok(n) } else { Err(Diagnostic::new(t.span, "expected name")) }
+    }
+    fn ty(&mut self) -> Result<Type, Diagnostic> {
+        let t = self.next();
+        match t.kind { Kind::IntTy => Ok(Type::Int), Kind::FloatTy => Ok(Type::Float), Kind::BoolTy => Ok(Type::Bool), Kind::CharTy => Ok(Type::Char), _ => Err(Diagnostic::new(t.span, "expected type")) }
+    }
     fn statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.current().span.start;
         if self.at(&Kind::LBrace) { return self.block(); }
         let kind = match self.current().kind.clone() {
+            Kind::Fn => {
+                self.next(); let name = self.name()?; self.expect(&Kind::LParen)?;
+                let mut params = Vec::new();
+                if !self.at(&Kind::RParen) {
+                    loop {
+                        if params.len() >= 128 { return Err(Diagnostic::new(self.current().span, "too many parameters")); }
+                        let n = self.name()?; self.expect(&Kind::Colon)?; let ty = self.ty()?;
+                        params.push((n, ty));
+                        if !self.eat(&Kind::Comma) { break; }
+                    }
+                }
+                self.expect(&Kind::RParen)?; self.expect(&Kind::Arrow)?;
+                let result = self.ty()?; let body = Box::new(self.block()?);
+                return Ok(Stmt { span: Span { start, end: body.span.end }, kind: StmtKind::Function(name, params, result, body) });
+            }
+            Kind::Return => { self.next(); StmtKind::Return(self.expr(0)?) }
             Kind::If => {
                 self.next(); let condition = self.expr(0)?;
                 let yes = Box::new(self.block()?);
@@ -100,7 +125,21 @@ impl Parser {
         let kind = match tok.kind {
             Kind::Int(v) => ExprKind::Literal(Value::Int(v)), Kind::Float(v) => ExprKind::Literal(Value::Float(v)),
             Kind::Bool(v) => ExprKind::Literal(Value::Bool(v)), Kind::Char(v) => ExprKind::Literal(Value::Char(v)),
-            Kind::Ident(v) => ExprKind::Name(v),
+            Kind::Ident(v) => {
+                if self.eat(&Kind::LParen) {
+                    let mut args = Vec::new();
+                    if !self.at(&Kind::RParen) {
+                        loop {
+                            if args.len() >= 128 { return Err(Diagnostic::new(self.current().span, "too many arguments")); }
+                            args.push(self.expr(0)?);
+                            if !self.eat(&Kind::Comma) { break; }
+                        }
+                    }
+                    let end = self.expect(&Kind::RParen)?.span.end;
+                    return self.binary_tail(Expr { kind: ExprKind::Call(v, args), span: Span { start: tok.span.start, end } }, min);
+                }
+                ExprKind::Name(v)
+            },
             Kind::Minus | Kind::Bang => {
                 let op = if tok.kind == Kind::Minus { Op::Neg } else { Op::Not };
                 let e = self.expr(7)?; let span = Span { start: tok.span.start, end: e.span.end };

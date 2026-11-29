@@ -2,16 +2,42 @@ use std::collections::HashMap;
 use pyc_diagnostics::{Diagnostic, Span};
 use pyc_syntax::parser::{Expr, ExprKind, Op, Stmt, StmtKind, Type, Value};
 
-pub use pyc_bytecode::{Instruction, Located, Program, VerifyLimits};
+pub use pyc_bytecode::{Body, Instruction, Located, Program, VerifyLimits};
+#[derive(Clone)]
+struct Signature { id: usize, params: Vec<Type>, result: Type }
 pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
-    let mut c = Compiler { code: Vec::new(), scopes: vec![HashMap::new()], slots: 0 };
-    for stmt in stmts { c.stmt(stmt)?; }
-    let span = stmts.last().map_or(Span { start: 0, end: 0 }, |s| s.span);
-    c.emit(Instruction::Halt, span);
-    Program::new(c.code, c.slots, VerifyLimits::default())
+    let mut signatures = HashMap::new();
+    let mut declarations = Vec::new();
+    for s in stmts {
+        if let StmtKind::Function(name, params, result, _) = &s.kind {
+            let signature = Signature { id: declarations.len()+1, params: params.iter().map(|(_,t)|*t).collect(), result:*result };
+            if signatures.insert(name.clone(),signature).is_some() { return Err(Diagnostic::new(s.span,"duplicate function")); }
+            declarations.push(s);
+        }
+    }
+    let mut entry = Compiler::new(&signatures,None);
+    for stmt in stmts { if !matches!(stmt.kind,StmtKind::Function(..)) { entry.stmt(stmt)?; } }
+    let span = stmts.last().map_or(Span { start:0,end:0 },|s|s.span);
+    entry.emit(Instruction::Halt,span);
+    let mut bodies=vec![Body { name:"<entry>".into(),params:vec![],result:None,code:entry.code,slots:entry.slots }];
+    for s in declarations {
+        let StmtKind::Function(name,params,result,body)=&s.kind else { unreachable!() };
+        let mut f=Compiler::new(&signatures,Some(*result));
+        for (name,ty) in params {
+            if f.scopes[0].insert(name.clone(),(f.slots,*ty)).is_some() {return Err(Diagnostic::new(s.span,"duplicate parameter"));}
+            f.slots+=1;
+        }
+        f.stmt(body)?;
+        f.emit(Instruction::Trap,s.span);
+        bodies.push(Body { name:name.clone(),params:params.iter().map(|(_,t)|*t).collect(),result:Some(*result),code:f.code,slots:f.slots });
+    }
+    Program::module(bodies,VerifyLimits::default())
 }
-struct Compiler { code: Vec<Located>, scopes: Vec<HashMap<String, (usize, Type)>>, slots: usize }
-impl Compiler {
+struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type)>>, slots:usize, signatures:&'a HashMap<String,Signature>, result:Option<Type> }
+impl<'a> Compiler<'a> {
+    fn new(signatures:&'a HashMap<String,Signature>, result:Option<Type>)->Self {
+        Self {code:vec![],scopes:vec![HashMap::new()],slots:0,signatures,result}
+    }
     fn emit(&mut self, instruction: Instruction, span: Span) -> usize {
         let i = self.code.len(); self.code.push(Located { instruction, span }); i
     }
@@ -34,6 +60,11 @@ impl Compiler {
     fn stmt(&mut self, s: &Stmt) -> Result<(), Diagnostic> {
         use Instruction::*;
         match &s.kind {
+            StmtKind::Function(..) => return Err(Diagnostic::new(s.span,"functions must be declared at module scope")),
+            StmtKind::Return(e) => {
+                let target=self.result.ok_or_else(||Diagnostic::new(s.span,"return outside function"))?;
+                let actual=self.expr(e)?; self.coerce(actual,target,e.span)?; self.emit(Return,s.span);
+            }
             StmtKind::Declare(ty, name, init) => {
                 if self.scopes.last().unwrap().contains_key(name) { return Err(Diagnostic::new(s.span, format!("duplicate variable {name}"))); }
                 let actual = if let Some(e) = init { self.expr(e)? } else {
@@ -82,6 +113,12 @@ impl Compiler {
         let ty = match &e.kind {
             ExprKind::Literal(v) => { self.emit(Push(*v), e.span); v.ty() }
             ExprKind::Name(name) => { let (slot, ty) = self.lookup(name, e.span)?; self.emit(Load(slot), e.span); ty }
+            ExprKind::Call(name,args) => {
+                let sig=self.signatures.get(name).cloned().ok_or_else(||Diagnostic::new(e.span,format!("unknown function {name}")))?;
+                if args.len()!=sig.params.len() {return Err(Diagnostic::new(e.span,"incorrect argument count"));}
+                for (arg,target) in args.iter().zip(sig.params) {let actual=self.expr(arg)?; self.coerce(actual,target,arg.span)?;}
+                self.emit(Call(sig.id),e.span); sig.result
+            }
             ExprKind::Unary(op, inner) => {
                 let t = self.expr(inner)?;
                 if !((*op == Op::Neg && numeric(t)) || (*op == Op::Not && t == Type::Bool)) { return Err(Diagnostic::new(e.span, "invalid unary operand")); }

@@ -1,11 +1,13 @@
 use pyc_diagnostics::{Diagnostic, Span};
-pub use pyc_syntax::parser::{Op, Value};
+pub use pyc_syntax::parser::{Op, Value, Type};
 #[derive(Debug, Clone, Copy)]
-pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Halt }
+pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt }
 #[derive(Debug, Clone)]
 pub struct Located { pub instruction: Instruction, pub span: Span }
 #[derive(Debug, Clone)]
-pub struct Program { code: Vec<Located>, slots: usize, max_stack: usize }
+pub struct Body { pub name: String, pub params: Vec<Type>, pub result: Option<Type>, pub code: Vec<Located>, pub slots: usize }
+#[derive(Debug, Clone)]
+pub struct Program { bodies: Vec<Body>, max_stack: usize }
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyLimits { pub instructions: usize, pub slots: usize, pub stack: usize }
 impl Default for VerifyLimits {
@@ -13,16 +15,36 @@ impl Default for VerifyLimits {
 }
 impl Program {
     pub fn new(code: Vec<Located>, slots: usize, limits: VerifyLimits) -> Result<Self, Diagnostic> {
+        Self::module(vec![Body { name: "<entry>".into(), params: vec![], result: None, code, slots }], limits)
+    }
+    pub fn module(bodies: Vec<Body>, limits: VerifyLimits) -> Result<Self, Diagnostic> {
         let span = Span { start: 0, end: 0 };
-        if code.is_empty() || code.len() > limits.instructions || slots > limits.slots {
-            return Err(Diagnostic::new(span, "bytecode size exceeds limit or is empty"));
+        if bodies.is_empty() || bodies.len() > 4096 || bodies[0].result.is_some() || !bodies[0].params.is_empty() {
+            return Err(Diagnostic::new(span, "invalid module entry"));
         }
+        let mut total = 0usize;
+        let mut max_stack = 0;
+        for (index, body) in bodies.iter().enumerate() {
+            total = total.checked_add(body.code.len()).ok_or_else(|| Diagnostic::new(span, "instruction count overflow"))?;
+            if total > limits.instructions || body.slots > limits.slots || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
+                return Err(Diagnostic::new(span, "invalid body or bytecode size limit"));
+            }
+            max_stack = max_stack.max(Self::verify_body(body, &bodies, limits)?);
+        }
+        Ok(Self { bodies, max_stack })
+    }
+    fn verify_body(body: &Body, bodies: &[Body], limits: VerifyLimits) -> Result<usize, Diagnostic> {
+        let code = &body.code;
+        let slots = body.slots;
         // Validate even unreachable instructions; arbitrary callers may construct IR.
-        for loc in &code {
+        for loc in code {
             use Instruction::*;
             match loc.instruction {
                 Load(i) | Store(i) if i >= slots => return Err(Diagnostic::new(loc.span, "invalid local slot")),
                 Jump(i) | JumpFalse(i) if i >= code.len() => return Err(Diagnostic::new(loc.span, "invalid jump target")),
+                Call(i) if i == 0 || i >= bodies.len() => return Err(Diagnostic::new(loc.span, "invalid call target")),
+                Return if body.result.is_none() => return Err(Diagnostic::new(loc.span, "return in entry body")),
+                Halt if body.result.is_some() => return Err(Diagnostic::new(loc.span, "halt in function")),
                 Push(Value::Float(x)) if !x.is_finite() => return Err(Diagnostic::new(loc.span, "non-finite constant")),
                 Unary(op) if !matches!(op, Op::Neg | Op::Not) => return Err(Diagnostic::new(loc.span, "invalid unary opcode")),
                 Binary(op) if matches!(op, Op::Neg | Op::Not | Op::And | Op::Or) => return Err(Diagnostic::new(loc.span, "invalid binary opcode")),
@@ -42,13 +64,16 @@ impl Program {
                 Store(_) | Pop | Print | JumpFalse(_) => (1, 0),
                 Promote | Unary(_) => (1, 1),
                 Binary(_) => (2, 1),
-                Jump(_) | Halt => (0, 0),
+                Call(i) => (bodies[i].params.len(), 1),
+                Return => (1, 0),
+                Jump(_) | Halt | Trap => (0, 0),
             };
             let next_height = h.checked_sub(pop).and_then(|v| v.checked_add(push)).ok_or_else(|| Diagnostic::new(loc.span, "invalid stack effect"))?;
             if next_height > limits.stack { return Err(Diagnostic::new(loc.span, "stack limit exceeded")); }
             max_stack = max_stack.max(next_height);
-            if matches!(loc.instruction, Halt) {
-                if h != 0 { return Err(Diagnostic::new(loc.span, "nonempty stack at halt")); }
+            if matches!(loc.instruction, Trap) { return Err(Diagnostic::new(loc.span, "reachable missing return")); }
+            if matches!(loc.instruction, Halt | Return) {
+                if next_height != 0 { return Err(Diagnostic::new(loc.span, "nonempty stack at termination")); }
                 continue;
             }
             let mut visit = |target: usize| -> Result<(), Diagnostic> {
@@ -65,10 +90,11 @@ impl Program {
                 _ => visit(pc + 1)?,
             }
         }
-        Ok(Self { code, slots, max_stack })
+        Ok(max_stack)
     }
-    pub fn instructions(&self) -> &[Located] { &self.code }
-    pub fn slot_count(&self) -> usize { self.slots }
+    pub fn instructions(&self) -> &[Located] { &self.bodies[0].code }
+    pub fn slot_count(&self) -> usize { self.bodies[0].slots }
+    pub fn bodies(&self) -> &[Body] { &self.bodies }
     pub fn max_stack(&self) -> usize { self.max_stack }
 }
 
@@ -84,8 +110,11 @@ impl Backend for TextBackend {
     fn emit(&self, program: &Program) -> Result<String, Self::Error> {
         use std::fmt::Write;
         let mut out = String::new();
-        for (i, loc) in program.instructions().iter().enumerate() {
-            writeln!(out, "{i:04} {:?} @ {}..{}", loc.instruction, loc.span.start, loc.span.end)?;
+        for (id, body) in program.bodies().iter().enumerate() {
+            writeln!(out, "body {id}: {}", body.name)?;
+            for (i, loc) in body.code.iter().enumerate() {
+                writeln!(out, "{i:04} {:?} @ {}..{}", loc.instruction, loc.span.start, loc.span.end)?;
+            }
         }
         Ok(out)
     }

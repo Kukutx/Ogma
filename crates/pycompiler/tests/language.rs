@@ -36,3 +36,18 @@ fn bounded_output_and_memory() {
     let p = compile("let x = 1; print(x);").unwrap();
     assert!(pycompiler::vm::execute_with_limits(&p, pycompiler::vm::Limits { slots: 0, ..Default::default() }).is_err());
 }
+
+#[test]
+fn recursion_and_forward_calls() {
+    let s="print(fact(6)); fn fact(n: int) -> int { if n <= 1 {return 1;} return n * fact(n-1); }";
+    assert_eq!(run(s,1000).unwrap().output,vec![Value::Int(720)]);
+    let s="fn even(n: int) -> bool {if n == 0 {return true;} return odd(n-1);} fn odd(n: int) -> bool {if n == 0 {return false;} return even(n-1);} print(even(12));";
+    assert_eq!(run(s,1000).unwrap().output,vec![Value::Bool(true)]);
+}
+#[test]
+fn functions_reject_invalid_contracts() {
+    for s in ["fn f() -> int {}", "fn f() -> int {return true;}", "fn f(x: int,x: int) -> int {return x;}", "return 1;", "fn f(x: int) -> int {return x;} print(f());", "{fn f() -> int {return 1;}}"] { assert!(compile(s).is_err(),"{s}"); }
+    let p=compile("fn looped() -> int {return looped();} print(looped());").unwrap();
+    let e=pycompiler::vm::execute_with_limits(&p,pycompiler::vm::Limits{call_depth:4,..Default::default()}).unwrap_err();
+    assert!(e.message.contains("call depth"));
+}

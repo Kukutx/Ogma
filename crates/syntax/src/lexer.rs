@@ -3,8 +3,8 @@ use crate::{Diagnostic, Span};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Int(i64), Float(f64), Bool(bool), Char(char), Ident(String),
-    IntTy, FloatTy, BoolTy, CharTy, Let, Print, If, Else, While,
-    LBrace, RBrace, LParen, RParen, Semi, Assign,
+    IntTy, FloatTy, BoolTy, CharTy, Let, Print, If, Else, While, Fn, Return,
+    LBrace, RBrace, LParen, RParen, Semi, Assign, Comma, Colon, Arrow,
     Plus, Minus, Star, Slash, Percent, Bang, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Eof,
 }
 #[derive(Debug, Clone)]
@@ -46,7 +46,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 match &source[start..i] {
                     "int" => Kind::IntTy, "float" => Kind::FloatTy, "bool" => Kind::BoolTy,
                     "char" => Kind::CharTy, "let" => Kind::Let, "print" => Kind::Print,
-                    "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While,
+                    "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "return" => Kind::Return,
                     "true" | "True" => Kind::Bool(true), "false" | "False" => Kind::Bool(false),
                     s => Kind::Ident(s.to_owned()),
                 }
@@ -65,7 +65,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 i += 1; Kind::Char(v)
             }
             b'{' => Kind::LBrace, b'}' => Kind::RBrace, b'(' => Kind::LParen, b')' => Kind::RParen,
-            b';' => Kind::Semi, b'+' => Kind::Plus, b'-' => Kind::Minus, b'*' => Kind::Star,
+            b';' => Kind::Semi, b'+' => Kind::Plus, b'-' if b.get(i) == Some(&b'>') => { i += 1; Kind::Arrow }, b'-' => Kind::Minus, b',' => Kind::Comma, b':' => Kind::Colon, b'*' => Kind::Star,
             b'/' => Kind::Slash, b'%' => Kind::Percent,
             b'=' if b.get(i) == Some(&b'=') => { i += 1; Kind::Eq }
             b'!' if b.get(i) == Some(&b'=') => { i += 1; Kind::Ne }

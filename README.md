@@ -20,3 +20,13 @@ cargo run -p pyc-cli -- emit examples/demo.pyc
 The language currently supports typed/inferred variables, scope, arithmetic, boolean expressions, loops, branches and print. The bytecode verifier validates jumps, slot indexes, stack heights and instruction forms; runtime checks operand types, initialization, arithmetic and resource bounds. This is not a security sandbox for hostile multi-tenant code: process isolation and external memory/CPU limits are still required. No stable bytecode serialization or ABI is promised.
 
 See [architecture](docs/architecture.md) for boundaries and outstanding work.
+
+## Functions
+```text
+fn factorial(n: int) -> int {
+    if n <= 1 { return 1; }
+    return n * factorial(n - 1);
+}
+print(factorial(6));
+```
+Module-scope functions have typed parameters and returns, forward calls, recursion, separate local frames and a configurable call-depth limit. Function bodies cannot capture entry locals. All reachable paths must return or loop. The verifier checks each function independently; the VM checks argument and return types and aggregate slot/operand limits.
