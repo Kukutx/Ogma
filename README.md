@@ -69,3 +69,6 @@ Ogma is named after Ogma, associated in Irish mythology with speech and the ogha
 
 
 Runtime stack limits are applied to executed instructions and aggregate active call frames, not unused function maxima. Calls reject insufficient result capacity before invoking host code. Cached dependencies still count toward the longest allowed import path, and custom optimizer passes are reverified at each boundary.
+
+
+Disjoint lexical scopes and completed range/match temporaries reuse local slots of the same static type. Live bindings and parameters remain isolated; bytecode generation stays deterministic. No new bytecode opcode or format change is required.
