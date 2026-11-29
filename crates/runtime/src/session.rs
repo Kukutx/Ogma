@@ -113,6 +113,8 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 if self.metrics.host_calls>=self.limits.host_calls{return Err(err("host call limit exceeded"));}
                 let start=self.stack.len().checked_sub(sig.params.len()).filter(|i|*i>=self.stack_base).ok_or_else(||err("host argument stack underflow"))?;
                 if self.stack[start..].iter().zip(&sig.params).any(|(v,t)|v.ty()!=*t){return Err(err("host argument type mismatch"));}
+                // Reject a call whose result cannot fit before invoking the host.
+                if start>=self.limits.stack{return Err(err("operand stack limit exceeded"));}
                 self.metrics.work=charge(self.metrics.work,sig.params.len(),self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 self.metrics.host_calls+=1;
                 let value=self.host.call(sig,&self.stack[start..]).map_err(|message|Diagnostic::new(loc.span,format!("host call: {message}")))?;
@@ -131,6 +133,9 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 let next_total=charge(next_base,callee.slots,self.limits.slots).ok_or_else(||err("slot limit exceeded"))?;
                 let arg_base=self.stack.len().checked_sub(callee.params.len()).filter(|i|*i>=self.stack_base).ok_or_else(||err("argument stack underflow"))?;
                 if self.stack[arg_base..].iter().zip(&callee.params).any(|(v,t)|v.ty()!=*t){return Err(err("argument type mismatch"));}
+                // A function always returns one value; do not start executing
+                // a frame that cannot publish that result to its caller.
+                if arg_base>=self.limits.stack{return Err(err("operand stack limit exceeded"));}
                 self.metrics.work=charge(self.metrics.work,callee.slots,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 self.slots.resize(next_total,None);
                 for (i,value) in self.stack.drain(arg_base..).enumerate(){self.slots[next_base+i]=Some(value);}
