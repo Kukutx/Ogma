@@ -365,3 +365,19 @@ fn stack_exhaustion_does_not_invoke_host_or_enter_an_impossible_call(){
     let p=compile("fn f()->int = 2; print(1 + f());").unwrap();
     assert_eq!(vm::execute_with_limits(&p,Limits{stack:2,..Default::default()}).unwrap().output,vec![Value::Int(3)]);
 }
+
+
+#[test]
+fn runtime_stack_limit_tracks_executed_paths_not_static_module_maximum(){
+    use ogma::vm::{self,Limits};
+    let p=compile("fn unused()->int = 1 + (2 + 3); print(7);").unwrap();
+    assert!(p.max_stack()>1);
+    let limits=Limits{stack:1,..Default::default()};
+    assert_eq!(vm::execute_with_limits(&p,limits).unwrap().output,vec![Value::Int(7)]);
+    let p=compile("print(if true { 1 } else { 2 + 3 });").unwrap();
+    assert_eq!(vm::execute_with_limits(&p,limits).unwrap().output,vec![Value::Int(1)]);
+    let p=compile("print(if false { 1 } else { 2 + 3 });").unwrap();
+    assert!(vm::execute_with_limits(&p,limits).unwrap_err().message.contains("stack limit"));
+    let p=compile("let a: int[];").unwrap();
+    assert!(vm::execute_with_limits(&p,Limits{stack:0,..Default::default()}).unwrap_err().message.contains("stack limit"));
+}
