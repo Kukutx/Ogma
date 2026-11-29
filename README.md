@@ -1,12 +1,12 @@
-# VeyraLang
+# OgmaLang
 A Rust-first embeddable language infrastructure, with a statically typed, expression-oriented language design.
 
 ## Build
 ```sh
 cargo test --workspace
-cargo run -p veyra-cli -- run examples/demo.vyr
-cargo run -p veyra-cli -- check examples/demo.vyr
-cargo run -p veyra-cli -- emit examples/demo.vyr
+cargo run -p ogma-cli -- run examples/demo.ogm
+cargo run -p ogma-cli -- check examples/demo.ogm
+cargo run -p ogma-cli -- emit examples/demo.ogm
 ```
 ## Architecture
 - diagnostics: spans and structured errors.
@@ -14,7 +14,7 @@ cargo run -p veyra-cli -- emit examples/demo.vyr
 - bytecode: typed instruction representation, control-flow/stack verifier and backend interface.
 - compiler: semantic checking and bytecode generation.
 - runtime: independently usable VM with explicit fuel, output, stack and slot limits.
-- veyra: public integration facade.
+- ogma: public integration facade.
 - cli: bounded input and command-line adapter.
 
 The language currently supports immutable inferred/annotated bindings and explicit mutation, scope, arithmetic, boolean expressions, loops, branches and print. The bytecode verifier validates jumps, slot indexes, stack heights and instruction forms; runtime checks operand types, initialization, arithmetic and resource bounds. This is not a security sandbox for hostile multi-tenant code: process isolation and external memory/CPU limits are still required. A versioned portable bytecode format is available; native ABI compatibility is not promised.
@@ -32,13 +32,13 @@ print(factorial(6))
 Module-scope functions have typed parameters and returns, forward calls, recursion, separate local frames and a configurable call-depth limit. Function bodies cannot capture entry locals. All reachable paths must return or loop. The verifier checks each function independently; the VM checks argument and return types and aggregate slot/operand limits.
 
 ## Portable artifacts
-`cargo run -p veyra-cli -- build examples/functions.vyr functions.vyrb` writes a new module; `cargo run -p veyra-cli -- exec functions.vyrb` loads, verifies and executes it without the source. Existing output files are not overwritten. The module format has explicit magic/version, little-endian fields and bounded decoding.
+`cargo run -p ogma-cli -- build examples/functions.ogm functions.ogmb` writes a new module; `cargo run -p ogma-cli -- exec functions.ogmb` loads, verifies and executes it without the source. Existing output files are not overwritten. The module format has explicit magic/version, little-endian fields and bounded decoding.
 
 ## Optimization and embedding
 `build-opt` enables the optional constant-folding pipeline. Each pass produces re-verified bytecode. The optimizer shares checked scalar semantics with the VM and leaves faulting operations intact. Optimized execution may consume fewer fuel units; the fuel budget measures actual instructions rather than source operations. Embedders can use `vm::execute_to` with a custom `OutputSink` for streaming or rejecting output while preserving output limits. No ambient native FFI is exposed.
 
 ## Modules
-`import math; print(math.square(9));` loads `math.vyr` from the entry source directory. Libraries contain only imports and functions; all functions are exported. The host can replace module loading via `modules::ModuleResolver`; the library performs no implicit I/O. Imports are linked statically into one verified binary, including transitive dependencies. Cycles, missing imports, undeclared qualified calls, duplicate names and excessive source/depth are rejected. Stdin compilation does not resolve modules.
+`import math; print(math.square(9));` loads `math.ogm` from the entry source directory. Libraries contain only imports and functions; all functions are exported. The host can replace module loading via `modules::ModuleResolver`; the library performs no implicit I/O. Imports are linked statically into one verified binary, including transitive dependencies. Cycles, missing imports, undeclared qualified calls, duplicate names and excessive source/depth are rejected. Stdin compilation does not resolve modules.
 
 ## Strings
 The `string` type supports immutable UTF-8 values, escaped literals, typed parameters/returns, concatenation and equality. Values share reference-counted backing storage. Individual strings are bounded to 64 KiB, program string constants to 8 MiB, and runtime concatenation/output have separate byte budgets. Incompatible binary artifacts must be rebuilt from source. String operations are intentionally not constant-folded, preserving their allocation budget semantics.
@@ -54,7 +54,7 @@ Declare `extern fn double(n: int) -> int;` and register the exact typed capabili
 ## Resumable execution
 `vm::Session` owns instruction position, call frames, contiguous reusable local slots and resource counters while borrowing the program, host and sink. `run_slice(n)` pauses after at most n instructions; total fuel and all other budgets persist. Completion and failure are terminal, so host side effects are not replayed. Metrics expose instruction count, calls, output and peak logical resource usage. The one-shot API uses the same engine; the binary format is unchanged.
 
-The verifier and optimizer now share one basic-block CFG representation. The default optimization pipeline folds constants, simplifies known boolean branches and removes unreachable code; every pass is reverified. `cargo run --release -p veyra --example perf` runs a fixed workload and reports elapsed time, executed instructions and binary size. Timing is informational rather than a noisy CI pass/fail threshold.
+The verifier and optimizer now share one basic-block CFG representation. The default optimization pipeline folds constants, simplifies known boolean branches and removes unreachable code; every pass is reverified. `cargo run --release -p ogma --example perf` runs a fixed workload and reports elapsed time, executed instructions and binary size. Timing is informational rather than a noisy CI pass/fail threshold.
 
 Workspace packages omit explicit release numbers and disable publishing. Binary compatibility identifiers remain internal.
 

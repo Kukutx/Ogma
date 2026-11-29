@@ -1,5 +1,5 @@
 [package]
-name = "veyra-compiler"
+name = "ogma-compiler"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +7,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-veyra-diagnostics = { path = "../diagnostics" }
-veyra-syntax = { path = "../syntax" }
-veyra-bytecode = { path = "../bytecode" }
+ogma-diagnostics = { path = "../diagnostics" }
+ogma-syntax = { path = "../syntax" }
+ogma-bytecode = { path = "../bytecode" }

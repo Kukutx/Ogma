@@ -1,6 +1,6 @@
 //! Dependency-free reproducible workload. Timing is informational, not a CI threshold.
 use std::{hint::black_box,time::Instant};
-use veyra::{compile,compile_optimized,vm,parser::Value};
+use ogma::{compile,compile_optimized,vm,parser::Value};
 fn main(){
     let source="fn step(n: int) -> int {if false {return 1/0;} return n+(2*3-5);} let mut i=0;while i<10000 {i=step(i);} print(i);";
     for (name,p) in [("plain",compile(source).unwrap()),("optimized",compile_optimized(source).unwrap())]{
@@ -9,6 +9,6 @@ fn main(){
             let result=black_box(vm::execute(black_box(&p),1_000_000).unwrap());
             assert_eq!(result.output,vec![Value::Int(10000)]);steps+=result.steps;
         }
-        println!("workload={name} iterations=20 steps={steps} elapsed_ns={} bytecode_bytes={}",start.elapsed().as_nanos(),veyra::bytecode::codec::encode(&p).unwrap().len());
+        println!("workload={name} iterations=20 steps={steps} elapsed_ns={} bytecode_bytes={}",start.elapsed().as_nanos(),ogma::bytecode::codec::encode(&p).unwrap().len());
     }
 }

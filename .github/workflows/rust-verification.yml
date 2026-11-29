@@ -19,20 +19,20 @@ jobs:
           RUSTFLAGS: -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace --release
-      - run: cargo run -p veyra-cli -- check examples/demo.vyr
-      - run: cargo run -p veyra-cli -- emit examples/demo.vyr
-      - run: cargo run -p veyra-cli -- run examples/demo.vyr
-      - run: cargo run -p veyra-cli -- build examples/functions.vyr functions.vyrb
-      - run: cargo run -p veyra-cli -- exec functions.vyrb
-      - run: cargo run -p veyra-cli -- build-opt examples/functions.vyr optimized.vyrb
-      - run: cargo run -p veyra-cli -- exec optimized.vyrb
-      - run: cargo run -p veyra-cli -- run examples/modules/main.vyr
-      - run: cargo run -p veyra-cli -- build-opt examples/modules/main.vyr modules.vyrb
-      - run: cargo run -p veyra-cli -- exec modules.vyrb
-      - run: cargo run -p veyra-cli -- run examples/strings.vyr
-      - run: cargo run -p veyra-cli -- build examples/strings.vyr strings.vyrb
-      - run: cargo run -p veyra-cli -- exec strings.vyrb
-      - run: cargo run -p veyra-cli -- run examples/arrays.vyr
-      - run: cargo run -p veyra-cli -- build-opt examples/arrays.vyr arrays.vyrb
-      - run: cargo run -p veyra-cli -- exec arrays.vyrb
-      - run: cargo run --release -p veyra --example perf
+      - run: cargo run -p ogma-cli -- check examples/demo.ogm
+      - run: cargo run -p ogma-cli -- emit examples/demo.ogm
+      - run: cargo run -p ogma-cli -- run examples/demo.ogm
+      - run: cargo run -p ogma-cli -- build examples/functions.ogm functions.ogmb
+      - run: cargo run -p ogma-cli -- exec functions.ogmb
+      - run: cargo run -p ogma-cli -- build-opt examples/functions.ogm optimized.ogmb
+      - run: cargo run -p ogma-cli -- exec optimized.ogmb
+      - run: cargo run -p ogma-cli -- run examples/modules/main.ogm
+      - run: cargo run -p ogma-cli -- build-opt examples/modules/main.ogm modules.ogmb
+      - run: cargo run -p ogma-cli -- exec modules.ogmb
+      - run: cargo run -p ogma-cli -- run examples/strings.ogm
+      - run: cargo run -p ogma-cli -- build examples/strings.ogm strings.ogmb
+      - run: cargo run -p ogma-cli -- exec strings.ogmb
+      - run: cargo run -p ogma-cli -- run examples/arrays.ogm
+      - run: cargo run -p ogma-cli -- build-opt examples/arrays.ogm arrays.ogmb
+      - run: cargo run -p ogma-cli -- exec arrays.ogmb
+      - run: cargo run --release -p ogma --example perf

@@ -1,0 +1,15 @@
+[package]
+name = "ogma"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+[lints]
+workspace = true
+
+[dependencies]
+ogma-diagnostics = { path = "../diagnostics" }
+ogma-syntax = { path = "../syntax" }
+ogma-bytecode = { path = "../bytecode" }
+ogma-compiler = { path = "../compiler" }
+ogma-runtime = { path = "../runtime" }
+ogma-optimizer = { path = "../optimizer" }

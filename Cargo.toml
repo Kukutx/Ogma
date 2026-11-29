@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/diagnostics", "crates/syntax", "crates/bytecode", "crates/compiler", "crates/optimizer", "crates/runtime", "crates/veyra", "crates/cli"]
-default-members = ["crates/veyra", "crates/cli"]
+members = ["crates/diagnostics", "crates/syntax", "crates/bytecode", "crates/compiler", "crates/optimizer", "crates/runtime", "crates/ogma", "crates/cli"]
+default-members = ["crates/ogma", "crates/cli"]
 resolver = "2"
 
 [workspace.package]

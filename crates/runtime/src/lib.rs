@@ -1,6 +1,6 @@
 pub mod host;
-use veyra_diagnostics::{Diagnostic, Span};
-use veyra_bytecode::{Program, Value};
+use ogma_diagnostics::{Diagnostic, Span};
+use ogma_bytecode::{Program, Value};
 
 #[derive(Debug, PartialEq)]
 pub struct Outcome { pub output: Vec<Value>, pub steps: u64 }

@@ -1,10 +1,10 @@
 [package]
-name = "veyra-optimizer"
+name = "ogma-optimizer"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
 [lints]
 workspace = true
 [dependencies]
-veyra-bytecode = { path = "../bytecode" }
-veyra-diagnostics = { path = "../diagnostics" }
+ogma-bytecode = { path = "../bytecode" }
+ogma-diagnostics = { path = "../diagnostics" }

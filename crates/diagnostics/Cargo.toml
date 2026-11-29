@@ -1,5 +1,5 @@
 [package]
-name = "veyra-diagnostics"
+name = "ogma-diagnostics"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

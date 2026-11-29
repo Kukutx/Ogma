@@ -1,12 +1,12 @@
 [package]
-name = "veyra-cli"
+name = "ogma-cli"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
 [lints]
 workspace = true
 [[bin]]
-name = "veyra"
+name = "ogma"
 path = "src/main.rs"
 [dependencies]
-veyra = { path = "../veyra" }
+ogma = { path = "../ogma" }
