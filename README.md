@@ -39,3 +39,6 @@ Module-scope functions have typed parameters and returns, forward calls, recursi
 
 ## Modules
 `import math; print(math.square(9));` loads `math.pyc` from the entry source directory. Libraries contain only imports and functions; all functions are exported. The host can replace module loading via `modules::ModuleResolver`; the library performs no implicit I/O. Imports are linked statically into one verified binary, including transitive dependencies. Cycles, missing imports, undeclared qualified calls, duplicate names and excessive source/depth are rejected. Stdin compilation does not resolve modules.
+
+## Strings
+The `string` type supports immutable UTF-8 values, escaped literals, typed parameters/returns, concatenation and equality. Values share reference-counted backing storage. Individual strings are bounded to 64 KiB, program string constants to 8 MiB, and runtime concatenation/output have separate byte budgets. The binary format is now v2; v1 files must be rebuilt from source. String operations are intentionally not constant-folded, preserving their allocation budget semantics.

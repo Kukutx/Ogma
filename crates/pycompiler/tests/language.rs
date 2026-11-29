@@ -92,3 +92,25 @@ fn host_output_is_bounded_and_fallible(){
     impl OutputSink for Reject{fn emit(&mut self,_:Value)->Result<(),String>{Err("denied".into())}}
     assert!(execute_to(&p,Limits::default(),&mut Reject).unwrap_err().message.contains("denied"));
 }
+
+#[test]
+fn utf8_strings_functions_and_codec(){
+    use pycompiler::bytecode::{codec,VerifyLimits};
+    let src=r#"fn greet(x: string) -> string {return "你好, " + x;} string empty; print(empty); print(greet("Rust")); print("é" == "é"); print("a" != "b");"#;
+    let p=compile(src).unwrap();let bytes=codec::encode(&p).unwrap();let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
+    let expected=vec![Value::String("".into()),Value::String("你好, Rust".into()),Value::Bool(true),Value::Bool(true)];
+    assert_eq!(pycompiler::vm::execute(&decoded,1000).unwrap().output,expected);
+    assert_eq!(pycompiler::vm::execute(&pycompiler::compile_optimized(src).unwrap(),1000).unwrap().output,expected);
+    for n in 0..bytes.len(){assert!(codec::decode(&bytes[..n],VerifyLimits::default()).is_err());}
+}
+#[test]
+fn string_limits_and_errors(){
+    use pycompiler::vm::{Limits,execute_with_limits};
+    let p=compile(r#"let s="a"; while true {s=s+s;}"#).unwrap();
+    assert!(execute_with_limits(&p,Limits{string_alloc_bytes:6,..Default::default()}).unwrap_err().message.contains("allocation budget"));
+    let p=compile(r#"print("abc"); print("abc");"#).unwrap();
+    assert!(execute_with_limits(&p,Limits{output_bytes:5,..Default::default()}).unwrap_err().message.contains("output byte"));
+    assert!(compile(r#"print("x"+1);"#).is_err());
+    assert!(compile("print(\"unclosed);").is_err());
+    let large=format!("print(\"{}\");","x".repeat(65537));assert!(compile(&large).is_err());
+}

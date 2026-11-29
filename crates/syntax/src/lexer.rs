@@ -2,8 +2,8 @@ use crate::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
-    Int(i64), Float(f64), Bool(bool), Char(char), Ident(String),
-    IntTy, FloatTy, BoolTy, CharTy, Let, Print, If, Else, While, Fn, Return, Import,
+    Int(i64), Float(f64), Bool(bool), Char(char), String(String), Ident(String),
+    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Print, If, Else, While, Fn, Return, Import,
     LBrace, RBrace, LParen, RParen, Semi, Assign, Comma, Colon, Arrow, Dot,
     Plus, Minus, Star, Slash, Percent, Bang, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Eof,
 }
@@ -45,11 +45,28 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 while b.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == b'_') { i += 1; }
                 match &source[start..i] {
                     "int" => Kind::IntTy, "float" => Kind::FloatTy, "bool" => Kind::BoolTy,
-                    "char" => Kind::CharTy, "let" => Kind::Let, "print" => Kind::Print,
+                    "char" => Kind::CharTy, "string" => Kind::StringTy, "let" => Kind::Let, "print" => Kind::Print,
                     "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "return" => Kind::Return, "import" => Kind::Import,
                     "true" | "True" => Kind::Bool(true), "false" | "False" => Kind::Bool(false),
                     s => Kind::Ident(s.to_owned()),
                 }
+            }
+            b'"' => {
+                let mut value = String::new();
+                loop {
+                    let ch = source[i..].chars().next().ok_or_else(|| Diagnostic::new(Span { start, end: i }, "unterminated string"))?;
+                    i += ch.len_utf8();
+                    if ch == '"' { break; }
+                    if ch == '\n' || ch == '\r' { return Err(Diagnostic::new(Span { start, end: i }, "newline in string")); }
+                    let ch = if ch == '\\' {
+                        let escaped = source[i..].chars().next().ok_or_else(|| Diagnostic::new(Span { start, end: i }, "unterminated escape"))?;
+                        i += escaped.len_utf8();
+                        match escaped { 'n' => '\n', 't' => '\t', 'r' => '\r', '0' => '\0', '\\' => '\\', '"' => '"', _ => return Err(Diagnostic::new(Span { start, end: i }, "unknown escape")) }
+                    } else { ch };
+                    value.push(ch);
+                    if value.len() > crate::parser::MAX_STRING_BYTES { return Err(Diagnostic::new(Span { start, end: i }, "string size limit exceeded")); }
+                }
+                Kind::String(value)
             }
             b'\'' => {
                 let v = source[i..].chars().next().ok_or_else(|| Diagnostic::new(Span { start, end: i }, "unterminated character"))?;

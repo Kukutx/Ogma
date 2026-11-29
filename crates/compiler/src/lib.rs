@@ -43,7 +43,7 @@ impl<'a> Compiler<'a> {
     }
     fn patch(&mut self, i: usize) {
         let target = self.code.len();
-        self.code[i].instruction = match self.code[i].instruction {
+        self.code[i].instruction = match self.code[i].instruction.clone() {
             Instruction::Jump(_) => Instruction::Jump(target),
             Instruction::JumpFalse(_) => Instruction::JumpFalse(target),
             _ => unreachable!("internal compiler jump patch"),
@@ -70,7 +70,7 @@ impl<'a> Compiler<'a> {
                 if self.scopes.last().unwrap().contains_key(name) { return Err(Diagnostic::new(s.span, format!("duplicate variable {name}"))); }
                 let actual = if let Some(e) = init { self.expr(e)? } else {
                     let ty = ty.ok_or_else(|| Diagnostic::new(s.span, "let requires an initializer"))?;
-                    let v = match ty { Type::Int => Value::Int(0), Type::Float => Value::Float(0.0), Type::Bool => Value::Bool(false), Type::Char => Value::Char('\0') };
+                    let v = match ty { Type::Int => Value::Int(0), Type::Float => Value::Float(0.0), Type::Bool => Value::Bool(false), Type::Char => Value::Char('\0'), Type::String => Value::String("".into()) };
                     self.emit(Push(v), s.span); ty
                 };
                 let target = ty.unwrap_or(actual);
@@ -112,7 +112,7 @@ impl<'a> Compiler<'a> {
     fn expr(&mut self, e: &Expr) -> Result<Type, Diagnostic> {
         use Instruction::*;
         let ty = match &e.kind {
-            ExprKind::Literal(v) => { self.emit(Push(*v), e.span); v.ty() }
+            ExprKind::Literal(v) => { self.emit(Push(v.clone()), e.span); v.ty() }
             ExprKind::Name(name) => { let (slot, ty) = self.lookup(name, e.span)?; self.emit(Load(slot), e.span); ty }
             ExprKind::Call(name,args) => {
                 let sig=self.signatures.get(name).cloned().ok_or_else(||Diagnostic::new(e.span,format!("unknown function {name}")))?;
@@ -140,6 +140,7 @@ impl<'a> Compiler<'a> {
                 let l = self.expr(a)?; let r = self.expr(b)?;
                 let both_num = numeric(l) && numeric(r);
                 let t = match op {
+                    Op::Add if l==Type::String && r==Type::String => Type::String,
                     Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem if both_num => if l == Type::Float || r == Type::Float { Type::Float } else { Type::Int },
                     Op::Eq | Op::Ne if both_num || l == r => Type::Bool,
                     Op::Lt | Op::Le | Op::Gt | Op::Ge if both_num => Type::Bool,

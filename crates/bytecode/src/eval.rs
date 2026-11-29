@@ -14,7 +14,8 @@ pub fn unary(op:Op,v:Value)->Result<Value,&'static str>{
 pub fn binary(op: Op, a: Value, b: Value) -> Result<Value, &'static str> {
     use Value::*;
     use Op::*;
-    if let (Int(x), Int(y)) = (a, b) {
+    if let (Int(x), Int(y)) = (&a, &b) {
+        let (x,y)=(*x,*y);
         return Ok(match op {
             Add => Int(x.checked_add(y).ok_or("integer overflow")?),
             Sub => Int(x.checked_sub(y).ok_or("integer overflow")?),
@@ -26,8 +27,8 @@ pub fn binary(op: Op, a: Value, b: Value) -> Result<Value, &'static str> {
             _ => return Err("invalid integer operation"),
         });
     }
-    let num = |v| match v { Int(x) => Some(x as f64), Float(x) => Some(x), _ => None };
-    if let (Some(x), Some(y)) = (num(a), num(b)) {
+    let num = |v:&Value| match v { Int(x) => Some(*x as f64), Float(x) => Some(*x), _ => None };
+    if let (Some(x), Some(y)) = (num(&a), num(&b)) {
         let value = match op {
             Eq => return Ok(Bool(x == y)), Ne => return Ok(Bool(x != y)),
             Lt => return Ok(Bool(x < y)), Le => return Ok(Bool(x <= y)), Gt => return Ok(Bool(x > y)), Ge => return Ok(Bool(x >= y)),
@@ -36,6 +37,12 @@ pub fn binary(op: Op, a: Value, b: Value) -> Result<Value, &'static str> {
             _ => return Err("invalid numeric operation"),
         };
         return if value.is_finite() { Ok(Float(value)) } else { Err("non-finite arithmetic result") };
+    }
+    if let (String(x),String(y))=(&a,&b) {
+        if op==Add {
+            let len=x.len().checked_add(y.len()).filter(|n|*n<=crate::MAX_STRING_BYTES).ok_or("string size limit exceeded")?;
+            let mut s=std::string::String::with_capacity(len);s.push_str(x);s.push_str(y);return Ok(String(s.into()));
+        }
     }
     match op {
         Eq if a.ty() == b.ty() => Ok(Bool(a == b)), Ne if a.ty() == b.ty() => Ok(Bool(a != b)),

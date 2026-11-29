@@ -4,8 +4,8 @@ use pyc_bytecode::{Instruction, Program, Value, eval};
 #[derive(Debug, PartialEq)]
 pub struct Outcome { pub output: Vec<Value>, pub steps: u64 }
 #[derive(Debug, Clone, Copy)]
-pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize }
-impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128 } } }
+pub struct Limits { pub fuel: u64, pub output_values: usize, pub slots: usize, pub stack: usize, pub call_depth: usize, pub string_alloc_bytes: usize, pub output_bytes: usize }
+impl Default for Limits { fn default() -> Self { Self { fuel: 1_000_000, output_values: 65_536, slots: 65_536, stack: 4096, call_depth: 128, string_alloc_bytes: 8*1024*1024, output_bytes: 8*1024*1024 } } }
 pub fn execute(program: &Program, fuel: u64) -> Result<Outcome, Diagnostic> {
     execute_with_limits(program, Limits { fuel, ..Limits::default() })
 }
@@ -34,6 +34,8 @@ pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut 
     let mut slots = vec![None; program.slot_count()];
     let mut stack = Vec::with_capacity(program.max_stack());
     let mut output_count=0usize;
+    let mut string_alloc=0usize;
+    let mut output_bytes=0usize;
     let mut steps = 0;
     loop {
         let loc = program.bodies()[body].code.get(pc).ok_or_else(|| Diagnostic::new(Span { start: 0, end: 0 }, "instruction pointer out of range"))?;
@@ -41,9 +43,9 @@ pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut 
         if steps >= limits.fuel { return Err(err("instruction budget exhausted")); }
         steps += 1; pc += 1;
         use Instruction::*;
-        match loc.instruction {
+        match loc.instruction.clone() {
             Push(v) => stack.push(v),
-            Load(i) => stack.push(slots.get(i).copied().flatten().ok_or_else(|| err("uninitialized slot"))?),
+            Load(i) => stack.push(slots.get(i).cloned().flatten().ok_or_else(|| err("uninitialized slot"))?),
             Store(i) => { let v = stack.pop().ok_or_else(|| err("stack underflow"))?; *slots.get_mut(i).ok_or_else(|| err("invalid slot"))? = Some(v); }
             Promote => { let v=stack.pop().ok_or_else(||err("stack underflow"))?;stack.push(eval::promote(v).map_err(err)?); }
             Unary(op) => {
@@ -53,6 +55,10 @@ pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut 
             Binary(op) => {
                 let b = stack.pop().ok_or_else(|| err("stack underflow"))?;
                 let a = stack.pop().ok_or_else(|| err("stack underflow"))?;
+                if op==pyc_bytecode::Op::Add && matches!((&a,&b),(Value::String(_),Value::String(_))){
+                    let n=a.string_bytes().checked_add(b.string_bytes()).ok_or_else(||err("string size overflow"))?;
+                    string_alloc=string_alloc.checked_add(n).filter(|n|*n<=limits.string_alloc_bytes).ok_or_else(||err("string allocation budget exhausted"))?;
+                }
                 stack.push(eval::binary(op, a, b).map_err(err)?);
             }
             Jump(target) => pc = target,
@@ -61,6 +67,7 @@ pub fn execute_to<S:OutputSink+?Sized>(program:&Program,limits:Limits,sink:&mut 
             Print => {
                 if output_count >= limits.output_values { return Err(err("output limit exceeded")); }
                 let value=stack.pop().ok_or_else(||err("stack underflow"))?;
+                output_bytes=output_bytes.checked_add(value.string_bytes()).filter(|n|*n<=limits.output_bytes).ok_or_else(||err("output byte limit exceeded"))?;
                 sink.emit(value).map_err(|message|Diagnostic::new(loc.span,format!("host output: {message}")))?;
                 output_count+=1;
             }

@@ -26,7 +26,7 @@ fn fold_body(body:&Body)->Body{
     let mut leaders=vec![false;code.len()];
     leaders[0]=true;
     for (i,loc) in code.iter().enumerate(){
-        match loc.instruction{
+        match loc.instruction.clone(){
             Jump(target)|JumpFalse(target)=>{leaders[target]=true;if i+1<code.len(){leaders[i+1]=true;}},
             Halt|Return|Trap=>{if i+1<code.len(){leaders[i+1]=true;}},
             _=>{}
@@ -38,12 +38,12 @@ fn fold_body(body:&Body)->Body{
     for (i,loc) in code.iter().enumerate(){
         if leaders[i]{block_start=output.len();remap[i]=block_start;}
         let available=output.len()-block_start;
-        let candidate=match loc.instruction{
-            Unary(op) if available>=1=>match output.last().unwrap().instruction{Push(v)=>eval::unary(op,v).ok().map(|v|(1,v)),_=>None},
-            Promote if available>=1=>match output.last().unwrap().instruction{Push(v)=>eval::promote(v).ok().map(|v|(1,v)),_=>None},
+        let candidate=match loc.instruction.clone(){
+            Unary(op) if available>=1=>match output.last().unwrap().instruction.clone(){Push(v)=>eval::unary(op,v).ok().map(|v|(1,v)),_=>None},
+            Promote if available>=1=>match output.last().unwrap().instruction.clone(){Push(v)=>eval::promote(v).ok().map(|v|(1,v)),_=>None},
             Binary(op) if available>=2=>{
-                match (output[output.len()-2].instruction,output[output.len()-1].instruction){
-                    (Push(a),Push(b))=>eval::binary(op,a,b).ok().map(|v|(2,v)),_=>None
+                match (output[output.len()-2].instruction.clone(),output[output.len()-1].instruction.clone()){
+                    (Push(a),Push(b)) if !matches!((&a,&b),(pyc_bytecode::Value::String(_),_)|(_,pyc_bytecode::Value::String(_)))=>eval::binary(op,a,b).ok().map(|v|(2,v)),_=>None
                 }
             },
             _=>None,
@@ -54,7 +54,7 @@ fn fold_body(body:&Body)->Body{
         }else{output.push(loc.clone());}
     }
     for loc in &mut output{
-        loc.instruction=match loc.instruction{Jump(t)=>Jump(remap[t]),JumpFalse(t)=>JumpFalse(remap[t]),other=>other};
+        loc.instruction=match loc.instruction.clone(){Jump(t)=>Jump(remap[t]),JumpFalse(t)=>JumpFalse(remap[t]),other=>other};
     }
     Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output}
 }

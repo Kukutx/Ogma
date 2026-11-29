@@ -2,15 +2,17 @@ use crate::{Diagnostic, Span};
 use crate::lexer::{Kind, Token};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Type { Int, Float, Bool, Char }
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Value { Int(i64), Float(f64), Bool(bool), Char(char) }
+pub enum Type { Int, Float, Bool, Char, String }
+pub const MAX_STRING_BYTES: usize = 65_536;
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value { Int(i64), Float(f64), Bool(bool), Char(char), String(std::sync::Arc<str>) }
 impl Value {
-    pub fn ty(self) -> Type { match self { Self::Int(_) => Type::Int, Self::Float(_) => Type::Float, Self::Bool(_) => Type::Bool, Self::Char(_) => Type::Char } }
+    pub fn string_bytes(&self)->usize { if let Self::String(s)=self {s.len()} else {0} }
+    pub fn ty(&self) -> Type { match self { Self::Int(_) => Type::Int, Self::Float(_) => Type::Float, Self::Bool(_) => Type::Bool, Self::Char(_) => Type::Char, Self::String(_) => Type::String } }
 }
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Int(x) => write!(f,"{x}"), Self::Float(x) => write!(f,"{x}"), Self::Bool(x) => write!(f,"{x}"), Self::Char(x) => write!(f,"{x}") }
+        match self { Self::Int(x) => write!(f,"{x}"), Self::Float(x) => write!(f,"{x}"), Self::Bool(x) => write!(f,"{x}"), Self::Char(x) => write!(f,"{x}"), Self::String(x) => write!(f,"{x}") }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +72,7 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type, Diagnostic> {
         let t = self.next();
-        match t.kind { Kind::IntTy => Ok(Type::Int), Kind::FloatTy => Ok(Type::Float), Kind::BoolTy => Ok(Type::Bool), Kind::CharTy => Ok(Type::Char), _ => Err(Diagnostic::new(t.span, "expected type")) }
+        match t.kind { Kind::IntTy => Ok(Type::Int), Kind::FloatTy => Ok(Type::Float), Kind::BoolTy => Ok(Type::Bool), Kind::CharTy => Ok(Type::Char), Kind::StringTy => Ok(Type::String), _ => Err(Diagnostic::new(t.span, "expected type")) }
     }
     fn statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.current().span.start;
@@ -104,8 +106,8 @@ impl Parser {
                 let body = Box::new(self.block()?);
                 return Ok(Stmt { span: Span { start, end: body.span.end }, kind: StmtKind::While(condition, body) });
             }
-            Kind::IntTy | Kind::FloatTy | Kind::BoolTy | Kind::CharTy | Kind::Let => {
-                let ty = match self.next().kind { Kind::IntTy => Some(Type::Int), Kind::FloatTy => Some(Type::Float), Kind::BoolTy => Some(Type::Bool), Kind::CharTy => Some(Type::Char), _ => None };
+            Kind::IntTy | Kind::FloatTy | Kind::BoolTy | Kind::CharTy | Kind::StringTy | Kind::Let => {
+                let ty = match self.next().kind { Kind::IntTy => Some(Type::Int), Kind::FloatTy => Some(Type::Float), Kind::BoolTy => Some(Type::Bool), Kind::CharTy => Some(Type::Char), Kind::StringTy => Some(Type::String), _ => None };
                 let tok = self.next();
                 let Kind::Ident(name) = tok.kind else { return Err(Diagnostic::new(tok.span, "expected variable name")); };
                 let init = if self.eat(&Kind::Assign) { Some(self.expr(0)?) } else { None };
@@ -125,7 +127,7 @@ impl Parser {
         let tok = self.next();
         let kind = match tok.kind {
             Kind::Int(v) => ExprKind::Literal(Value::Int(v)), Kind::Float(v) => ExprKind::Literal(Value::Float(v)),
-            Kind::Bool(v) => ExprKind::Literal(Value::Bool(v)), Kind::Char(v) => ExprKind::Literal(Value::Char(v)),
+            Kind::Bool(v) => ExprKind::Literal(Value::Bool(v)), Kind::Char(v) => ExprKind::Literal(Value::Char(v)), Kind::String(v) => ExprKind::Literal(Value::String(v.into())),
             Kind::Ident(mut v) => {
                 let qualified=self.eat(&Kind::Dot);
                 if qualified { v.push('.'); v.push_str(&self.name()?); }

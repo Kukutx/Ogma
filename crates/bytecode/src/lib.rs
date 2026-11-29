@@ -1,8 +1,8 @@
 pub mod codec;
 pub mod eval;
 use pyc_diagnostics::{Diagnostic, Span};
-pub use pyc_syntax::parser::{Op, Value, Type};
-#[derive(Debug, Clone, Copy)]
+pub use pyc_syntax::parser::{Op, Value, Type, MAX_STRING_BYTES};
+#[derive(Debug, Clone)]
 pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt }
 #[derive(Debug, Clone)]
 pub struct Located { pub instruction: Instruction, pub span: Span }
@@ -25,11 +25,18 @@ impl Program {
             return Err(Diagnostic::new(span, "invalid module entry"));
         }
         let mut total = 0usize;
+        let mut string_bytes=0usize;
         let mut max_stack = 0;
         for (index, body) in bodies.iter().enumerate() {
             total = total.checked_add(body.code.len()).ok_or_else(|| Diagnostic::new(span, "instruction count overflow"))?;
             if total > limits.instructions || body.slots > limits.slots || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
                 return Err(Diagnostic::new(span, "invalid body or bytecode size limit"));
+            }
+            for loc in &body.code {
+                if let Instruction::Push(Value::String(s))=&loc.instruction {
+                    string_bytes=string_bytes.checked_add(s.len()).ok_or_else(||Diagnostic::new(loc.span,"string constant size overflow"))?;
+                    if s.len()>MAX_STRING_BYTES || string_bytes>8*1024*1024 {return Err(Diagnostic::new(loc.span,"string constant limit exceeded"));}
+                }
             }
             max_stack = max_stack.max(Self::verify_body(body, &bodies, limits)?);
         }
@@ -125,7 +132,7 @@ impl Backend for TextBackend {
 mod tests {
     use super::*;
     fn p(ops: &[Instruction]) -> Result<Program, Diagnostic> {
-        Program::new(ops.iter().map(|instruction| Located { instruction: *instruction, span: Span { start: 0, end: 0 } }).collect(), 0, VerifyLimits::default())
+        Program::new(ops.iter().map(|instruction| Located { instruction: instruction.clone(), span: Span { start: 0, end: 0 } }).collect(), 0, VerifyLimits::default())
     }
     #[test]
     fn rejects_invalid_control_flow_and_stack() {
