@@ -38,3 +38,15 @@ print(value)
 ```
 
 A final expression in a function block is an implicit return only when it is not terminated by a semicolon. An expression-bodied function uses `=`. Conditional expressions require an `else`, identical result types, and one expression per branch; `else if` is supported. A statement-form `if` remains distinct and does not implicitly return. Trailing commas are accepted in parameter, argument and array lists.
+
+## Pattern matching
+
+```text
+fn classify(n: int) -> string = match n {
+    -1 => "negative",
+    0 => "zero",
+    _ => "other",
+}
+```
+
+A match evaluates its subject once. Integer, boolean, character and string literal patterns must have the subject's exact type. A wildcard covers the remaining values and must be last. Boolean matches may cover both boolean values without a wildcard. Duplicate, unreachable and non-exhaustive arms are rejected. All arm results have the same type. Arms are separated by commas or qualifying newlines. Signed integer literals include the minimum signed 64-bit value. Integer/float comparisons are exact even beyond the float's integer precision; mixed arithmetic still promotes to float.

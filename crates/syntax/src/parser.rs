@@ -48,6 +48,7 @@ impl Expr{
             ExprKind::Unary(_,e)|ExprKind::Length(e)=>e.height,
             ExprKind::Binary(_,a,b)|ExprKind::Index(a,b)=>a.height.max(b.height),
             ExprKind::Conditional(c,a,b)=>c.height.max(a.height).max(b.height),
+            ExprKind::Match(subject,arms)=>subject.height.max(arms.iter().map(|(_,e)|e.height).max().unwrap_or(0)),
             ExprKind::Call(_,args)|ExprKind::Array(args)=>args.iter().map(|e|e.height).max().unwrap_or(0),
         };
         let height=child.checked_add(1).filter(|n|*n<=128).ok_or_else(||Diagnostic::new(span,"expression tree depth limit exceeded"))?;
@@ -55,7 +56,9 @@ impl Expr{
     }
 }
 #[derive(Debug, Clone)]
-pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Array(Vec<Expr>), Index(Box<Expr>,Box<Expr>), Length(Box<Expr>), Conditional(Box<Expr>,Box<Expr>,Box<Expr>), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
+pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Array(Vec<Expr>), Index(Box<Expr>,Box<Expr>), Length(Box<Expr>), Conditional(Box<Expr>,Box<Expr>,Box<Expr>), Match(Box<Expr>,Vec<(Pattern,Expr)>), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
+#[derive(Debug,Clone,PartialEq)]
+pub enum Pattern{Literal(Value),Wildcard}
 #[derive(Debug, Clone)]
 pub struct Stmt { pub kind: StmtKind, pub span: Span }
 #[derive(Debug, Clone)]
@@ -67,6 +70,9 @@ pub enum StmtKind {
 pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
     if !matches!(tokens.last().map(|t| &t.kind), Some(Kind::Eof)) {
         return Err(Diagnostic::new(Span { start: 0, end: 0 }, "missing EOF token"));
+    }
+    if tokens[..tokens.len()-1].iter().any(|t|matches!(t.kind,Kind::Eof)){
+        return Err(Diagnostic::new(Span{start:0,end:0},"unexpected early EOF token"));
     }
     let mut p = Parser { tokens, i: 0, depth: 0 };
     let mut stmts = Vec::new();
@@ -205,6 +211,42 @@ impl Parser {
         }else{self.expression_block()?};
         Expr::new(ExprKind::Conditional(Box::new(condition),Box::new(yes),Box::new(no)),Span{start,end})
     }
+    fn pattern(&mut self)->Result<Pattern,Diagnostic>{
+        let tok=self.next();
+        let value=match tok.kind{
+            Kind::Ident(n) if n=="_"=>return Ok(Pattern::Wildcard),
+            Kind::Int(n)=>Value::Int(n),
+            Kind::Bool(n)=>Value::Bool(n),
+            Kind::Char(n)=>Value::Char(n),
+            Kind::String(n)=>Value::String(n.into()),
+            Kind::Minus=>{let next=self.next();match next.kind{
+                Kind::MinMagnitude=>Value::Int(i64::MIN),
+                Kind::Int(n)=>Value::Int(-n),
+                _=>return Err(Diagnostic::new(next.span,"expected integer pattern")),
+            }},
+            _=>return Err(Diagnostic::new(tok.span,"expected scalar literal or wildcard pattern")),
+        };
+        Ok(Pattern::Literal(value))
+    }
+    fn match_expr(&mut self,start:usize)->Result<Expr,Diagnostic>{
+        let subject=self.expr(0)?;
+        self.expect(&Kind::LBrace)?;
+        let mut arms=Vec::new();
+        while !self.at(&Kind::RBrace){
+            if arms.len()>=128{return Err(Diagnostic::new(self.current().span,"match arm limit exceeded"));}
+            let pattern=self.pattern()?;self.expect(&Kind::FatArrow)?;
+            let value=self.expr(0)?;
+            arms.push((pattern,value));
+            if self.at(&Kind::RBrace){break;}
+            if !self.eat(&Kind::Comma)&&!self.eat(&Kind::Semi){
+                return Err(Diagnostic::new(self.current().span,"expected comma or newline between match arms"));
+            }
+            while self.eat(&Kind::Semi){}
+        }
+        let end=self.expect(&Kind::RBrace)?.span.end;
+        if arms.is_empty(){return Err(Diagnostic::new(Span{start,end},"match requires at least one arm"));}
+        Expr::new(ExprKind::Match(Box::new(subject),arms),Span{start,end})
+    }
     fn expr(&mut self, min: u8) -> Result<Expr, Diagnostic> { self.nested(|p| p.expr_inner(min)) }
     fn expr_inner(&mut self, min: u8) -> Result<Expr, Diagnostic> {
         let tok = self.next();
@@ -212,6 +254,9 @@ impl Parser {
             Kind::Int(v) => ExprKind::Literal(Value::Int(v)), Kind::Float(v) => ExprKind::Literal(Value::Float(v)),
             Kind::Bool(v) => ExprKind::Literal(Value::Bool(v)), Kind::Char(v) => ExprKind::Literal(Value::Char(v)), Kind::String(v) => ExprKind::Literal(Value::String(v.into())),
             Kind::If=>{let e=self.conditional(tok.span.start)?;return self.binary_tail(e,min);}
+            Kind::Match=>{let e=self.match_expr(tok.span.start)?;return self.binary_tail(e,min);}
+            Kind::Minus if self.at(&Kind::MinMagnitude)=>{let end=self.next().span.end;let e=Expr::new(ExprKind::Literal(Value::Int(i64::MIN)),Span{start:tok.span.start,end})?;return self.binary_tail(e,min);}
+            Kind::MinMagnitude=>return Err(Diagnostic::new(tok.span,"integer out of range")),
             Kind::LBracket => {
                 let mut values=Vec::new();
                 if self.at(&Kind::RBracket){return Err(Diagnostic::new(tok.span,"empty array literal requires a typed declaration"));}

@@ -300,3 +300,43 @@ print([1, 2,][0])
     }
     assert!(run("fn f()->int=if false {1} else {1/0};print(f());",100).unwrap_err().message.contains("zero"));
 }
+
+#[test]
+fn match_exhaustiveness_and_single_subject_evaluation(){
+    let src=r#"
+fn classify(n: int) -> string = match n {
+    -1 => "negative",
+    0 => "zero",
+    _ => "other",
+}
+fn flag(b: bool) -> int = match b {
+    true => 1,
+    false => 2,
+}
+print(classify(-1))
+print(classify(0))
+print(classify(5))
+print(flag(false))
+print(match 'a' { 'a' => 7, _ => 1/0 })
+"#;
+    let expected=vec![Value::String("negative".into()),Value::String("zero".into()),Value::String("other".into()),Value::Int(2),Value::Int(7)];
+    assert_eq!(run(src,1000).unwrap().output,expected);
+    assert_eq!(ogma::vm::execute(&ogma::compile_optimized(src).unwrap(),1000).unwrap().output,expected);
+    for s in ["print(match 1 {1=>2})","print(match true {true=>1})","print(match true {true=>1,true=>2,_=>3})","print(match 1 {_=>2,1=>3})","print(match 1 {true=>2,_=>3})","print(match true {true=>1,false=>false})","print(match 1.0 {_=>1})"]{
+        assert!(compile(s).is_err(),"{s}");
+    }
+    use ogma::{bytecode::{HostSignature,Type},vm::{self,Limits,host::Registry}};
+    let p=compile("extern fn next()->int; print(match next() {0=>1,1=>2,_=>3})").unwrap();
+    let mut count=0;let mut host=Registry::new();host.register(HostSignature{name:"next".into(),params:vec![],result:Type::Int},|_|{count+=1;Ok(Value::Int(1))}).unwrap();
+    let mut out=Vec::new();vm::execute_with_host(&p,Limits::default(),&mut out,&mut host).unwrap();
+    drop(host);assert_eq!(count,1);assert_eq!(out,vec![Value::Int(2)]);
+}
+#[test]
+fn exact_mixed_numeric_comparison_and_minimum_literal(){
+    let src="print(-9223372036854775808); print(9007199254740993 == 9007199254740992.0); print(9223372036854775807 < 9223372036854775808.0); print(-1 > -1.5); print(-1.5 < -1);";
+    let expected=vec![Value::Int(i64::MIN),Value::Bool(false),Value::Bool(true),Value::Bool(true),Value::Bool(true)];
+    assert_eq!(run(src,1000).unwrap().output,expected);
+    assert_eq!(ogma::vm::execute(&ogma::compile_optimized(src).unwrap(),1000).unwrap().output,expected);
+    assert!(compile("print(9223372036854775808)").is_err());
+    assert!(run("print(--9223372036854775808)",100).unwrap_err().message.contains("overflow"));
+}

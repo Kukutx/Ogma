@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use ogma_diagnostics::{Diagnostic, Span};
-use ogma_syntax::parser::{Expr, ExprKind, Op, Stmt, StmtKind, Type, Value};
+use ogma_syntax::parser::{Expr, ExprKind, Op, Pattern, Stmt, StmtKind, Type, Value};
 
 pub use ogma_bytecode::{Body, Instruction, Located, Program, VerifyLimits};
 #[derive(Clone)]
@@ -157,6 +157,42 @@ impl<'a> Compiler<'a> {
         let ty = match &e.kind {
             ExprKind::Literal(v) => { self.emit(Push(v.clone()), e.span); v.ty() }
             ExprKind::Name(name) => { let (slot, ty,_) = self.lookup(name, e.span)?; self.emit(Load(slot), e.span); ty }
+            ExprKind::Match(subject,arms)=>{
+                let ty=self.expr(subject)?;
+                if !matches!(ty,Type::Int|Type::Bool|Type::Char|Type::String){
+                    return Err(Diagnostic::new(subject.span,"match requires int, bool, char or string"));
+                }
+                let mut seen:Vec<&Value>=Vec::new();let mut complete=false;
+                for (pattern,arm) in arms{
+                    if complete{return Err(Diagnostic::new(arm.span,"unreachable match arm"));}
+                    match pattern{
+                        Pattern::Wildcard=>complete=true,
+                        Pattern::Literal(value)=>{
+                            if value.ty()!=ty{return Err(Diagnostic::new(arm.span,"match pattern type mismatch"));}
+                            if seen.contains(&value){return Err(Diagnostic::new(arm.span,"duplicate match pattern"));}
+                            seen.push(value);
+                            if ty==Type::Bool&&seen.len()==2{complete=true;}
+                        }
+                    }
+                }
+                if !complete{return Err(Diagnostic::new(e.span,"non-exhaustive match"));}
+                let slot=self.slots;self.slots+=1;self.emit(Store(slot),subject.span);
+                let mut result=None;let mut ends=Vec::new();
+                for (i,(pattern,arm)) in arms.iter().enumerate(){
+                    let last=i+1==arms.len();
+                    let fail=if !last{
+                        let Pattern::Literal(value)=pattern else{return Err(Diagnostic::new(arm.span,"unreachable match arm"));};
+                        self.emit(Load(slot),subject.span);self.emit(Push(value.clone()),arm.span);
+                        self.emit(Binary(Op::Eq),arm.span);Some(self.emit(JumpFalse(0),arm.span))
+                    }else{None};
+                    let actual=self.expr(arm)?;
+                    if result.is_some_and(|t|t!=actual){return Err(Diagnostic::new(arm.span,"match arm types must agree"));}
+                    result=Some(actual);
+                    if let Some(fail)=fail{ends.push(self.emit(Jump(0),arm.span));self.patch(fail);}
+                }
+                for edge in ends{self.patch(edge);}
+                result.ok_or_else(||Diagnostic::new(e.span,"empty match"))?
+            }
             ExprKind::Conditional(condition,yes,no)=>{
                 self.condition(condition)?;
                 let jf=self.emit(JumpFalse(0),condition.span);

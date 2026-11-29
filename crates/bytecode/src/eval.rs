@@ -11,6 +11,20 @@ pub fn unary(op:Op,v:Value)->Result<Value,&'static str>{
         _=>return Err("invalid unary operand"),
     })
 }
+// Compare without rounding the integer to f64. Finite f64 values below
+// 2^63 and at least -2^63 can be truncated to i64 exactly in range.
+fn compare_int_float(integer:i64,float:f64)->Result<core::cmp::Ordering,&'static str>{
+    use core::cmp::Ordering::*;
+    if !float.is_finite(){return Err("non-finite operand");}
+    if float>=9223372036854775808.0{return Ok(Less);}
+    if float< -9223372036854775808.0{return Ok(Greater);}
+    let truncated=float.trunc();
+    Ok(match integer.cmp(&(truncated as i64)){
+        Equal if float>truncated=>Less,
+        Equal if float<truncated=>Greater,
+        order=>order,
+    })
+}
 pub fn binary(op: Op, a: Value, b: Value) -> Result<Value, &'static str> {
     use Value::*;
     use Op::*;
@@ -26,6 +40,19 @@ pub fn binary(op: Op, a: Value, b: Value) -> Result<Value, &'static str> {
             Eq => Bool(x == y), Ne => Bool(x != y), Lt => Bool(x < y), Le => Bool(x <= y), Gt => Bool(x > y), Ge => Bool(x >= y),
             _ => return Err("invalid integer operation"),
         });
+    }
+    if matches!(op,Eq|Ne|Lt|Le|Gt|Ge){
+        let mixed=match (&a,&b){
+            (Int(i),Float(f))=>Some(compare_int_float(*i,*f)?),
+            (Float(f),Int(i))=>Some(compare_int_float(*i,*f)?.reverse()),
+            _=>None,
+        };
+        if let Some(order)=mixed{
+            return Ok(Bool(match op{
+                Eq=>order.is_eq(),Ne=>!order.is_eq(),Lt=>order.is_lt(),Le=>!order.is_gt(),
+                Gt=>order.is_gt(),Ge=>!order.is_lt(),_=>unreachable!(),
+            }));
+        }
     }
     let num = |v:&Value| match v { Int(x) => Some(*x as f64), Float(x) => Some(*x), _ => None };
     if let (Some(x), Some(y)) = (num(&a), num(&b)) {

@@ -95,6 +95,7 @@ impl Namespace<'_>{
                 }else{return Err(error(e.span,self.name,format!("unknown local function {n}")));}
                 for arg in args{self.expr(arg)?;}
             }
+            ExprKind::Match(subject,arms)=>{self.expr(subject)?;for (_,arm) in arms{self.expr(arm)?;}}
             ExprKind::Conditional(c,a,b)=>{self.expr(c)?;self.expr(a)?;self.expr(b)?;}
             ExprKind::Array(items)=>{for item in items{self.expr(item)?;}}
             ExprKind::Index(a,b)=>{self.expr(a)?;self.expr(b)?;}

@@ -2,9 +2,9 @@ use crate::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
-    Int(i64), Float(f64), Bool(bool), Char(char), String(String), Ident(String),
-    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Mut, Print, If, Else, While, For, In, Loop, Break, Continue, Fn, Return, Import, Len, Extern,
-    LBrace, RBrace, LParen, RParen, LBracket, RBracket, Semi, Assign, Comma, Colon, Arrow, Dot, Range,
+    Int(i64), MinMagnitude, Float(f64), Bool(bool), Char(char), String(String), Ident(String),
+    IntTy, FloatTy, BoolTy, CharTy, StringTy, Let, Mut, Print, If, Else, Match, While, For, In, Loop, Break, Continue, Fn, Return, Import, Len, Extern,
+    LBrace, RBrace, LParen, RParen, LBracket, RBracket, Semi, Assign, Comma, Colon, Arrow, FatArrow, Dot, Range,
     Plus, Minus, Star, Slash, Percent, Bang, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Eof,
 }
 #[derive(Debug, Clone)]
@@ -39,7 +39,11 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     if !v.is_finite() { return Err(Diagnostic::new(span, "non-finite float")); }
                     Kind::Float(v)
                 } else {
-                    Kind::Int(source[start..i].parse().map_err(|_| Diagnostic::new(span, "integer out of range"))?)
+                    match source[start..i].parse::<i64>(){
+                        Ok(n)=>Kind::Int(n),
+                        Err(_) if &source[start..i]=="9223372036854775808"=>Kind::MinMagnitude,
+                        Err(_)=>return Err(Diagnostic::new(span,"integer out of range")),
+                    }
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -47,7 +51,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 match &source[start..i] {
                     "int" => Kind::IntTy, "float" => Kind::FloatTy, "bool" => Kind::BoolTy,
                     "char" => Kind::CharTy, "string" => Kind::StringTy, "let" => Kind::Let, "mut"=>Kind::Mut, "for"=>Kind::For, "in"=>Kind::In, "loop"=>Kind::Loop, "break"=>Kind::Break, "continue"=>Kind::Continue, "print" => Kind::Print,
-                    "if" => Kind::If, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "extern" => Kind::Extern, "return" => Kind::Return, "import" => Kind::Import, "len" => Kind::Len,
+                    "if" => Kind::If, "match"=>Kind::Match, "else" => Kind::Else, "while" => Kind::While, "fn" => Kind::Fn, "extern" => Kind::Extern, "return" => Kind::Return, "import" => Kind::Import, "len" => Kind::Len,
                     "true" | "True" => Kind::Bool(true), "false" | "False" => Kind::Bool(false),
                     s => Kind::Ident(s.to_owned()),
                 }
@@ -85,6 +89,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             b'[' => Kind::LBracket, b']' => Kind::RBracket, b'{' => Kind::LBrace, b'}' => Kind::RBrace, b'(' => Kind::LParen, b')' => Kind::RParen,
             b';' => Kind::Semi, b'+' => Kind::Plus, b'-' if b.get(i) == Some(&b'>') => { i += 1; Kind::Arrow }, b'-' => Kind::Minus, b',' => Kind::Comma, b':' => Kind::Colon, b'.' if b.get(i)==Some(&b'.')=>{i+=1;Kind::Range}, b'.' => Kind::Dot, b'*' => Kind::Star,
             b'/' => Kind::Slash, b'%' => Kind::Percent,
+            b'=' if b.get(i)==Some(&b'>')=>{i+=1;Kind::FatArrow}
             b'=' if b.get(i) == Some(&b'=') => { i += 1; Kind::Eq }
             b'!' if b.get(i) == Some(&b'=') => { i += 1; Kind::Ne }
             b'<' if b.get(i) == Some(&b'=') => { i += 1; Kind::Le }
@@ -112,8 +117,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
 }
 
 fn ends_statement(k:&Kind)->bool{
-    matches!(k,Kind::Int(_)|Kind::Float(_)|Kind::Bool(_)|Kind::Char(_)|Kind::String(_)|Kind::Ident(_)|Kind::RParen|Kind::RBracket|Kind::RBrace|Kind::IntTy|Kind::FloatTy|Kind::BoolTy|Kind::CharTy|Kind::StringTy|Kind::Break|Kind::Continue)
+    matches!(k,Kind::Int(_)|Kind::MinMagnitude|Kind::Float(_)|Kind::Bool(_)|Kind::Char(_)|Kind::String(_)|Kind::Ident(_)|Kind::RParen|Kind::RBracket|Kind::RBrace|Kind::IntTy|Kind::FloatTy|Kind::BoolTy|Kind::CharTy|Kind::StringTy|Kind::Break|Kind::Continue)
 }
 fn continues_statement(k:&Kind)->bool{
-    matches!(k,Kind::Semi|Kind::RBrace|Kind::LBrace|Kind::Else|Kind::Comma|Kind::Colon|Kind::Assign|Kind::Arrow|Kind::Dot|Kind::Range|Kind::Plus|Kind::Minus|Kind::Star|Kind::Slash|Kind::Percent|Kind::Eq|Kind::Ne|Kind::Lt|Kind::Le|Kind::Gt|Kind::Ge|Kind::And|Kind::Or)
+    matches!(k,Kind::Semi|Kind::RBrace|Kind::LBrace|Kind::Else|Kind::Comma|Kind::Colon|Kind::Assign|Kind::Arrow|Kind::FatArrow|Kind::Dot|Kind::Range|Kind::Plus|Kind::Minus|Kind::Star|Kind::Slash|Kind::Percent|Kind::Eq|Kind::Ne|Kind::Lt|Kind::Le|Kind::Gt|Kind::Ge|Kind::And|Kind::Or)
 }
