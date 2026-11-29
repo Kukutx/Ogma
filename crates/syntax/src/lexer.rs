@@ -112,7 +112,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
 }
 
 fn ends_statement(k:&Kind)->bool{
-    matches!(k,Kind::Int(_)|Kind::Float(_)|Kind::Bool(_)|Kind::Char(_)|Kind::String(_)|Kind::Ident(_)|Kind::RParen|Kind::RBracket|Kind::IntTy|Kind::FloatTy|Kind::BoolTy|Kind::CharTy|Kind::StringTy|Kind::Break|Kind::Continue)
+    matches!(k,Kind::Int(_)|Kind::Float(_)|Kind::Bool(_)|Kind::Char(_)|Kind::String(_)|Kind::Ident(_)|Kind::RParen|Kind::RBracket|Kind::RBrace|Kind::IntTy|Kind::FloatTy|Kind::BoolTy|Kind::CharTy|Kind::StringTy|Kind::Break|Kind::Continue)
 }
 fn continues_statement(k:&Kind)->bool{
     matches!(k,Kind::Semi|Kind::RBrace|Kind::LBrace|Kind::Else|Kind::Comma|Kind::Colon|Kind::Assign|Kind::Arrow|Kind::Dot|Kind::Range|Kind::Plus|Kind::Minus|Kind::Star|Kind::Slash|Kind::Percent|Kind::Eq|Kind::Ne|Kind::Lt|Kind::Le|Kind::Gt|Kind::Ge|Kind::And|Kind::Or)

@@ -47,6 +47,7 @@ impl Expr{
             ExprKind::Literal(_)|ExprKind::Name(_)=>0,
             ExprKind::Unary(_,e)|ExprKind::Length(e)=>e.height,
             ExprKind::Binary(_,a,b)|ExprKind::Index(a,b)=>a.height.max(b.height),
+            ExprKind::Conditional(c,a,b)=>c.height.max(a.height).max(b.height),
             ExprKind::Call(_,args)|ExprKind::Array(args)=>args.iter().map(|e|e.height).max().unwrap_or(0),
         };
         let height=child.checked_add(1).filter(|n|*n<=128).ok_or_else(||Diagnostic::new(span,"expression tree depth limit exceeded"))?;
@@ -54,7 +55,7 @@ impl Expr{
     }
 }
 #[derive(Debug, Clone)]
-pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Array(Vec<Expr>), Index(Box<Expr>,Box<Expr>), Length(Box<Expr>), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
+pub enum ExprKind { Literal(Value), Name(String), Call(String, Vec<Expr>), Array(Vec<Expr>), Index(Box<Expr>,Box<Expr>), Length(Box<Expr>), Conditional(Box<Expr>,Box<Expr>,Box<Expr>), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
 #[derive(Debug, Clone)]
 pub struct Stmt { pub kind: StmtKind, pub span: Span }
 #[derive(Debug, Clone)]
@@ -95,12 +96,19 @@ impl Parser {
         self.depth += 1; let result = f(self); self.depth -= 1; result
     }
     fn statement(&mut self) -> Result<Stmt, Diagnostic> { self.nested(Self::statement_inner) }
-    fn block(&mut self) -> Result<Stmt, Diagnostic> {
+    fn block(&mut self) -> Result<Stmt, Diagnostic> {self.block_with_tail(false)}
+    fn block_with_tail(&mut self,tail:bool) -> Result<Stmt, Diagnostic> {
         let start = self.expect(&Kind::LBrace)?.span.start;
         let mut stmts = Vec::new();
         while !self.at(&Kind::RBrace) {
             if self.at(&Kind::Eof) { return Err(Diagnostic::new(self.current().span, "unclosed block")); }
-            if !self.eat(&Kind::Semi){stmts.push(self.statement()?);}
+            if !self.eat(&Kind::Semi){
+                let mut stmt=self.statement()?;
+                if tail&&self.at(&Kind::RBrace)&&!matches!(self.tokens[self.i-1].kind,Kind::Semi){
+                    if let StmtKind::Expr(e)=stmt.kind{stmt.kind=StmtKind::Return(e);}
+                }
+                stmts.push(stmt);
+            }
         }
         let end = self.next().span.end;
         Ok(Stmt { kind: StmtKind::Block(stmts), span: Span { start, end } })
@@ -128,7 +136,7 @@ impl Parser {
                         if params.len() >= 128 { return Err(Diagnostic::new(self.current().span, "too many parameters")); }
                         let n = self.name()?; self.expect(&Kind::Colon)?; let ty = self.ty()?;
                         params.push((n, ty));
-                        if !self.eat(&Kind::Comma) { break; }
+                        if !self.eat(&Kind::Comma)||self.at(&Kind::RParen) { break; }
                     }
                 }
                 self.expect(&Kind::RParen)?; self.expect(&Kind::Arrow)?;
@@ -137,7 +145,10 @@ impl Parser {
                     let end=self.end_statement()?;
                     return Ok(Stmt{span:Span{start,end},kind:StmtKind::External(name,params,result)});
                 }
-                let body = Box::new(self.block()?);
+                let body=if self.eat(&Kind::Assign){
+                    let e=self.expr(0)?;let end=self.end_statement()?;
+                    Box::new(Stmt{span:Span{start:e.span.start,end},kind:StmtKind::Return(e)})
+                }else{Box::new(self.block_with_tail(true)?)};
                 return Ok(Stmt { span: Span { start, end: body.span.end }, kind: StmtKind::Function(name, params, result, body) });
             }
             Kind::Return => { self.next(); StmtKind::Return(self.expr(0)?) }
@@ -178,19 +189,36 @@ impl Parser {
         let end = self.end_statement()?;
         Ok(Stmt { kind, span: Span { start, end } })
     }
+    fn expression_block(&mut self)->Result<(Expr,usize),Diagnostic>{
+        self.expect(&Kind::LBrace)?;
+        let value=self.expr(0)?;
+        let end=self.expect(&Kind::RBrace)?.span.end;
+        Ok((value,end))
+    }
+    fn conditional(&mut self,start:usize)->Result<Expr,Diagnostic>{
+        let condition=self.expr(0)?;
+        let (yes,_)=self.expression_block()?;
+        self.expect(&Kind::Else)?;
+        let (no,end)=if self.at(&Kind::If){
+            let next=self.next().span.start;
+            let no=self.nested(|p|p.conditional(next))?;let end=no.span.end;(no,end)
+        }else{self.expression_block()?};
+        Expr::new(ExprKind::Conditional(Box::new(condition),Box::new(yes),Box::new(no)),Span{start,end})
+    }
     fn expr(&mut self, min: u8) -> Result<Expr, Diagnostic> { self.nested(|p| p.expr_inner(min)) }
     fn expr_inner(&mut self, min: u8) -> Result<Expr, Diagnostic> {
         let tok = self.next();
         let kind = match tok.kind {
             Kind::Int(v) => ExprKind::Literal(Value::Int(v)), Kind::Float(v) => ExprKind::Literal(Value::Float(v)),
             Kind::Bool(v) => ExprKind::Literal(Value::Bool(v)), Kind::Char(v) => ExprKind::Literal(Value::Char(v)), Kind::String(v) => ExprKind::Literal(Value::String(v.into())),
+            Kind::If=>{let e=self.conditional(tok.span.start)?;return self.binary_tail(e,min);}
             Kind::LBracket => {
                 let mut values=Vec::new();
                 if self.at(&Kind::RBracket){return Err(Diagnostic::new(tok.span,"empty array literal requires a typed declaration"));}
                 loop{
                     if values.len()>=MAX_ARRAY_ELEMENTS{return Err(Diagnostic::new(tok.span,"array length limit exceeded"));}
                     values.push(self.expr(0)?);
-                    if !self.eat(&Kind::Comma){break;}
+                    if !self.eat(&Kind::Comma)||self.at(&Kind::RBracket){break;}
                 }
                 let end=self.expect(&Kind::RBracket)?.span.end;
                 return self.binary_tail(Expr::new(ExprKind::Array(values),Span{start:tok.span.start,end})?,min);
@@ -208,7 +236,7 @@ impl Parser {
                         loop {
                             if args.len() >= 128 { return Err(Diagnostic::new(self.current().span, "too many arguments")); }
                             args.push(self.expr(0)?);
-                            if !self.eat(&Kind::Comma) { break; }
+                            if !self.eat(&Kind::Comma)||self.at(&Kind::RParen) { break; }
                         }
                     }
                     let end = self.expect(&Kind::RParen)?.span.end;

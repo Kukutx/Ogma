@@ -272,3 +272,31 @@ fn range_bounds_once_and_nested_loop_control(){
     let s="let mut n=3; for i in 0..n {n=n-1; for j in 0..2 {if j==0 {continue;} print(i);break;}}";
     assert_eq!(run(s,500).unwrap().output,vec![Value::Int(0),Value::Int(1),Value::Int(2)]);
 }
+
+#[test]
+fn conditional_values_tail_returns_and_expression_functions(){
+    let source=r#"
+fn sign(x: int,) -> int = if x < 0 { -1 } else if x == 0 { 0 } else { 1 }
+fn twice(x: int) -> int {
+    x * 2
+}
+fn choose(flag: bool) -> int {
+    let a = if flag { 4 } else { 1 / 0 }
+    a + 1
+}
+let x = if true { twice(3,) } else { 0 }
+print(x)
+print(sign(-8))
+print(sign(0))
+print(sign(2))
+print(choose(true))
+print([1, 2,][0])
+"#;
+    let expected=vec![Value::Int(6),Value::Int(-1),Value::Int(0),Value::Int(1),Value::Int(5),Value::Int(1)];
+    assert_eq!(run(source,1000).unwrap().output,expected);
+    assert_eq!(veyra::vm::execute(&veyra::compile_optimized(source).unwrap(),1000).unwrap().output,expected);
+    for source in ["let x=if true {1} else {false};","let x=if 1 {1} else {2};","let x=if true {1};","fn f()->int {1;}"]{
+        assert!(compile(source).is_err(),"{source}");
+    }
+    assert!(run("fn f()->int=if false {1} else {1/0};print(f());",100).unwrap_err().message.contains("zero"));
+}

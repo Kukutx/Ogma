@@ -157,6 +157,15 @@ impl<'a> Compiler<'a> {
         let ty = match &e.kind {
             ExprKind::Literal(v) => { self.emit(Push(v.clone()), e.span); v.ty() }
             ExprKind::Name(name) => { let (slot, ty,_) = self.lookup(name, e.span)?; self.emit(Load(slot), e.span); ty }
+            ExprKind::Conditional(condition,yes,no)=>{
+                self.condition(condition)?;
+                let jf=self.emit(JumpFalse(0),condition.span);
+                let a=self.expr(yes)?;
+                let end=self.emit(Jump(0),yes.span);
+                self.patch(jf);let b=self.expr(no)?;
+                if a!=b{return Err(Diagnostic::new(e.span,"conditional branch types must match"));}
+                self.patch(end);a
+            }
             ExprKind::Array(values)=>{
                 let mut element=None;
                 for item in values{

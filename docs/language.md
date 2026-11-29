@@ -22,4 +22,19 @@ print(sum(values))
 - `loop`, `while`, `for`, `break`, `continue`, `if / else if / else` are supported.
 - Functions use `fn name(parameter: Type) -> Type`. All reachable terminating paths return a value. Modules use explicit imports and qualified names. Host capabilities use `extern fn` and explicit registration.
 - Arithmetic overflow, division by zero, invalid indexing and exhausted execution budgets produce diagnostics.
-- The current compiler emits verified portable bytecode. Native code generation, generics, algebraic data types and expression-valued blocks are not yet implemented.
+- The current compiler emits verified portable bytecode. Native code generation, generics, algebraic data types and general expression-valued statement blocks are not yet implemented.
+
+## Expression-oriented forms
+
+```text
+fn abs(x: int) -> int = if x < 0 { -x } else { x }
+
+fn square(x: int) -> int {
+    x * x
+}
+
+let value = if true { square(4) } else { 0 }
+print(value)
+```
+
+A final expression in a function block is an implicit return only when it is not terminated by a semicolon. An expression-bodied function uses `=`. Conditional expressions require an `else`, identical result types, and one expression per branch; `else if` is supported. A statement-form `if` remains distinct and does not implicitly return. Trailing commas are accepted in parameter, argument and array lists.
