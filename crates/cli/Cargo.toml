@@ -1,0 +1,12 @@
+[package]
+name = "pyc-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+[lints]
+workspace = true
+[[bin]]
+name = "pycompiler"
+path = "src/main.rs"
+[dependencies]
+pycompiler = { path = "../pycompiler" }

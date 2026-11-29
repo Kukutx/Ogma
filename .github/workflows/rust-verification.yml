@@ -7,15 +7,15 @@ permissions:
   contents: read
 jobs:
   verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: rust
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable && rustup default stable
-      - run: cargo test --all-targets
-      - run: cargo run -- check examples/demo.pyc
-      - run: cargo run -- emit examples/demo.pyc
-      - run: cargo run -- run examples/demo.pyc
+      - run: rustup default stable
+      - run: cargo test --workspace
+      - run: cargo build --workspace --release
+      - run: cargo run -p pyc-cli -- check examples/demo.pyc
+      - run: cargo run -p pyc-cli -- emit examples/demo.pyc
+      - run: cargo run -p pyc-cli -- run examples/demo.pyc

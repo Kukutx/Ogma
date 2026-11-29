@@ -1,0 +1,14 @@
+[package]
+name = "pycompiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+[lints]
+workspace = true
+
+[dependencies]
+pyc-diagnostics = { path = "../diagnostics" }
+pyc-syntax = { path = "../syntax" }
+pyc-bytecode = { path = "../bytecode" }
+pyc-compiler = { path = "../compiler" }
+pyc-runtime = { path = "../runtime" }
