@@ -53,3 +53,5 @@ Declare `extern fn double(n: int) -> int;` and register the exact typed capabili
 
 ## Resumable execution
 `vm::Session` owns instruction position, call frames, contiguous reusable local slots and resource counters while borrowing the program, host and sink. `run_slice(n)` pauses after at most n instructions; total fuel and all other budgets persist. Completion and failure are terminal, so host side effects are not replayed. Metrics expose instruction count, calls, output and peak logical resource usage. The one-shot API uses the same engine; v4 artifacts remain compatible.
+
+The verifier and optimizer now share one basic-block CFG representation. The default optimization pipeline folds constants, simplifies known boolean branches and removes unreachable code; every pass is reverified. `cargo run --release -p pycompiler --example perf` runs a fixed workload and reports elapsed time, executed instructions and binary size. Timing is informational rather than a noisy CI pass/fail threshold.

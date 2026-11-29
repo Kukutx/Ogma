@@ -12,23 +12,10 @@ fn charge(work:&mut usize,n:usize,loc:&crate::Located)->Result<(),Diagnostic>{
 pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usize)->Result<usize,Diagnostic>{
     use Instruction::*;
     let code=&body.code;
-    // The structural pass has already checked every operand index and target.
-    let mut leader=vec![false;code.len()];
-    leader[0]=true;
-    for (i,loc) in code.iter().enumerate(){
-        match loc.instruction{
-            Jump(t)|JumpFalse(t)=>{leader[t]=true;if i+1<code.len(){leader[i+1]=true;}},
-            Halt|Return|Trap=>{if i+1<code.len(){leader[i+1]=true;}},
-            _=>{}
-        }
-    }
-    let starts:Vec<usize>=leader.iter().enumerate().filter_map(|(i,b)|b.then_some(i)).collect();
-    let mut block_at=vec![0usize;code.len()];
-    for (id,&start) in starts.iter().enumerate(){
-        block_at[start..starts.get(id+1).copied().unwrap_or(code.len())].fill(id);
-    }
-    let mut states:Vec<Option<State>>=vec![None;starts.len()];
-    let mut queued=vec![false;starts.len()];
+    let graph=crate::cfg::Graph::build(code)?;
+    let blocks=graph.blocks();
+    let mut states:Vec<Option<State>>=vec![None;blocks.len()];
+    let mut queued=vec![false;blocks.len()];
     let mut initial=State{locals:vec![None;body.slots],stack:Vec::new()};
     for (slot,ty) in initial.locals.iter_mut().zip(&body.params){*slot=Some(*ty);}
     states[0]=Some(initial);
@@ -37,11 +24,11 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
     let mut max_stack=0;
     while let Some(id)=pending.pop(){
         queued[id]=false;
-        let start=starts[id];let end=starts.get(id+1).copied().unwrap_or(code.len());
+        let start=blocks[id].start;let end=blocks[id].end;
         let mut state=states[id].as_ref().expect("queued block has state").clone();
         charge(work,state.locals.len()+state.stack.len()+1,&code[start])?;
-        let mut successors=[None,None];
-        for (pc,loc) in code.iter().enumerate().take(end).skip(start){
+        let successors=blocks[id].successors;
+        for loc in &code[start..end]{
             charge(work,1,loc)?;
             let err=|s:&str|Diagnostic::new(loc.span,s);
             let pop=|s:&mut State|s.stack.pop().ok_or_else(||err("invalid stack effect"));
@@ -73,10 +60,10 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                     if !matches!(pop(&mut state)?,Type::Array(_)){return Err(err("len requires array"));}
                     state.stack.push(Type::Int);
                 }
-                Jump(t)=>{successors[0]=Some(*t);break;}
-                JumpFalse(t)=>{
+                Jump(_)=>{break;}
+                JumpFalse(_)=>{
                     if pop(&mut state)?!=Type::Bool{return Err(err("branch condition must be bool"));}
-                    successors=[Some(*t),Some(pc+1)];break;
+                    break;
                 }
                 Pop|Print=>{pop(&mut state)?;}
                 HostCall(sig)=>{
@@ -107,12 +94,12 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
             }
             if state.stack.len()>limits.stack{return Err(err("stack limit exceeded"));}
             max_stack=max_stack.max(state.stack.len());
-            if pc+1==end{successors[0]=Some(end);}
+
         }
         let loc=&code[end-1];
         for target in successors.into_iter().flatten(){
             if target>=code.len(){return Err(Diagnostic::new(loc.span,"control flow falls off program"));}
-            let next=block_at[target];
+            let next=graph.block_at(target).ok_or_else(||Diagnostic::new(loc.span,"invalid successor"))?;
             charge(work,state.locals.len()+state.stack.len()+1,loc)?;
             let changed=if let Some(old)=&mut states[next]{
                 if old.stack!=state.stack{return Err(Diagnostic::new(loc.span,"inconsistent operand stack types at join"));}

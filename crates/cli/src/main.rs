@@ -40,7 +40,7 @@ fn entry()->Result<(),Box<dyn std::error::Error>>{
         let root=absolute.parent().ok_or("missing source directory")?.to_owned();
         pycompiler::modules::compile(source,&mut DirectoryResolver{root},Default::default())?
     };
-    let program=if command=="build-opt"{pycompiler::optimizer::optimize(&program,&[&pycompiler::optimizer::ConstantFold],VerifyLimits::default())?}else{program};
+    let program=if command=="build-opt"{pycompiler::optimizer::optimize_default(&program,VerifyLimits::default())?}else{program};
     match command{
         "check" if args.len()==2=>println!("OK"),
         "emit" if args.len()==2=>print!("{}",TextBackend.emit(&program)?),

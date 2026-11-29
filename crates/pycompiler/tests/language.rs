@@ -199,3 +199,19 @@ fn session_errors_are_terminal_and_fuel_is_global(){
     let e=s.run_slice(100).unwrap_err();assert_eq!(s.run_slice(100).unwrap_err(),e);assert_eq!(s.metrics().host_calls,1);
     drop(s);drop(host);assert_eq!(count,1);
 }
+
+#[test]
+fn shared_cfg_prunes_dead_paths_without_changing_faults(){
+    use pycompiler::{bytecode::{codec,VerifyLimits},vm};
+    let src="fn f(n: int) -> int { if false {return 1/0;} if 2+3==5 {return n+1;} return 99;} print(f(4));";
+    let p=compile(src).unwrap();let opt=pycompiler::compile_optimized(src).unwrap();
+    let a=vm::execute(&p,1000).unwrap();let b=vm::execute(&opt,1000).unwrap();
+    assert_eq!(a.output,b.output);assert_eq!(b.output,vec![Value::Int(5)]);assert!(b.steps<a.steps);
+    let count=|p:&pycompiler::bytecode::Program|p.bodies().iter().map(|b|b.code.len()).sum::<usize>();
+    assert!(count(&opt)<count(&p));let data=codec::encode(&opt).unwrap();assert_eq!(vm::execute(&codec::decode(&data,VerifyLimits::default()).unwrap(),1000).unwrap().output,b.output);
+    for seed in 0..64 {
+        let s=format!("let x={seed}; while x<64 {{if false {{print(1/0);}} x=x+1;}} print(x);");
+        let p=compile(&s).unwrap();let q=pycompiler::compile_optimized(&s).unwrap();
+        assert_eq!(vm::execute(&p,2000).unwrap().output,vm::execute(&q,2000).unwrap().output);
+    }
+}

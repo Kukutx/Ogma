@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod eval;
 pub mod types;
+pub mod cfg;
 mod verify;
 use pyc_diagnostics::{Diagnostic, Span};
 pub use pyc_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS};

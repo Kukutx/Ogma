@@ -16,22 +16,16 @@ pub struct ConstantFold;
 impl Pass for ConstantFold{
     fn name(&self)->&str{"constant-fold"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
-        let bodies=program.bodies().iter().map(fold_body).collect();
+        let bodies=program.bodies().iter().map(fold_body).collect::<Result<Vec<_>,_>>()?;
         Program::module(bodies,limits)
     }
 }
-fn fold_body(body:&Body)->Body{
+fn fold_body(body:&Body)->Result<Body,Diagnostic>{
     use Instruction::*;
     let code=&body.code;
+    let graph=pyc_bytecode::cfg::Graph::build(code)?;
     let mut leaders=vec![false;code.len()];
-    leaders[0]=true;
-    for (i,loc) in code.iter().enumerate(){
-        match loc.instruction.clone(){
-            Jump(target)|JumpFalse(target)=>{leaders[target]=true;if i+1<code.len(){leaders[i+1]=true;}},
-            Halt|Return|Trap=>{if i+1<code.len(){leaders[i+1]=true;}},
-            _=>{}
-        }
-    }
+    for block in graph.blocks(){leaders[block.start]=true;}
     let mut remap=vec![0usize;code.len()];
     let mut output:Vec<Located>=Vec::with_capacity(code.len());
     let mut block_start=0;
@@ -56,5 +50,47 @@ fn fold_body(body:&Body)->Body{
     for loc in &mut output{
         loc.instruction=match loc.instruction.clone(){Jump(t)=>Jump(remap[t]),JumpFalse(t)=>JumpFalse(remap[t]),other=>other};
     }
-    Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output}
+    Ok(Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output})
+}
+
+#[derive(Default)]
+pub struct ControlFlowSimplify;
+impl Pass for ControlFlowSimplify{
+    fn name(&self)->&str{"control-flow-simplify"}
+    fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
+        let bodies=program.bodies().iter().map(simplify).collect::<Result<Vec<_>,_>>()?;
+        Program::module(bodies,limits)
+    }
+}
+fn simplify(body:&Body)->Result<Body,Diagnostic>{
+    use Instruction::*;
+    use pyc_bytecode::{cfg::Graph,Value};
+    let mut code=body.code.clone();
+    let graph=Graph::build(&code)?;
+    for block in graph.blocks(){
+        if block.end-block.start<2{continue;}
+        let i=block.end-2;
+        if let (Push(Value::Bool(value)),JumpFalse(target))=(&code[i].instruction,&code[i+1].instruction){
+            let next=if *value{block.end}else{*target};
+            if next<code.len(){code[i].instruction=Jump(next);}
+        }
+    }
+    let graph=Graph::build(&code)?;
+    let reachable=graph.reachable()?;
+    let mut output=Vec::new();let mut remap=vec![usize::MAX;code.len()];
+    for (id,block) in graph.blocks().iter().enumerate(){
+        if !reachable[id]{continue;}
+        for i in block.start..block.end{remap[i]=output.len();output.push(code[i].clone());}
+    }
+    for loc in &mut output{
+        match &mut loc.instruction{
+            Jump(target)|JumpFalse(target)=>{*target=remap[*target];}
+            _=>{}
+        }
+    }
+    Ok(Body{code:output,..body.clone()})
+}
+/// Single default pipeline shared by library and CLI.
+pub fn optimize_default(program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
+    optimize(program,&[&ConstantFold,&ControlFlowSimplify],limits)
 }
