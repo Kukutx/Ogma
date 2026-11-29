@@ -104,20 +104,20 @@ impl Parser {
             Kind::Minus | Kind::Bang => {
                 let op = if tok.kind == Kind::Minus { Op::Neg } else { Op::Not };
                 let e = self.expr(7)?; let span = Span { start: tok.span.start, end: e.span.end };
-                let mut lhs = Expr { kind: ExprKind::Unary(op, Box::new(e)), span };
-                return self.binary_tail(&mut lhs, min);
+                let lhs = Expr { kind: ExprKind::Unary(op, Box::new(e)), span };
+                return self.binary_tail(lhs, min);
             }
             Kind::LParen => {
                 let mut e = self.expr(0)?; let end = self.expect(&Kind::RParen)?.span.end;
                 e.span = Span { start: tok.span.start, end };
-                return self.binary_tail(&mut e, min);
+                return self.binary_tail(e, min);
             }
             _ => return Err(Diagnostic::new(tok.span, "expected expression")),
         };
-        let mut lhs = Expr { kind, span: tok.span };
-        self.binary_tail(&mut lhs, min)
+        let lhs = Expr { kind, span: tok.span };
+        self.binary_tail(lhs, min)
     }
-    fn binary_tail(&mut self, lhs: &mut Expr, min: u8) -> Result<Expr, Diagnostic> {
+    fn binary_tail(&mut self, mut lhs: Expr, min: u8) -> Result<Expr, Diagnostic> {
         let mut count = 0;
         while let Some((op, precedence)) = binary(&self.current().kind) {
             if precedence < min { break; }
@@ -126,9 +126,9 @@ impl Parser {
             self.next();
             let rhs = self.expr(precedence + 1)?;
             let span = Span { start: lhs.span.start, end: rhs.span.end };
-            *lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs.clone()), Box::new(rhs)), span };
+            lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), span };
         }
-        Ok(lhs.clone())
+        Ok(lhs)
     }
 }
 fn binary(k: &Kind) -> Option<(Op, u8)> {
