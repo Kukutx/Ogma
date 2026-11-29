@@ -1,0 +1,142 @@
+use crate::{Diagnostic, Span};
+use crate::lexer::{Kind, Token};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Type { Int, Float, Bool, Char }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Value { Int(i64), Float(f64), Bool(bool), Char(char) }
+impl Value {
+    pub fn ty(self) -> Type { match self { Self::Int(_) => Type::Int, Self::Float(_) => Type::Float, Self::Bool(_) => Type::Bool, Self::Char(_) => Type::Char } }
+}
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Int(x) => write!(f,"{x}"), Self::Float(x) => write!(f,"{x}"), Self::Bool(x) => write!(f,"{x}"), Self::Char(x) => write!(f,"{x}") }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Neg, Not }
+#[derive(Debug, Clone)]
+pub struct Expr { pub kind: ExprKind, pub span: Span }
+#[derive(Debug, Clone)]
+pub enum ExprKind { Literal(Value), Name(String), Unary(Op, Box<Expr>), Binary(Op, Box<Expr>, Box<Expr>) }
+#[derive(Debug, Clone)]
+pub struct Stmt { pub kind: StmtKind, pub span: Span }
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Declare(Option<Type>, String, Option<Expr>), Assign(String, Expr), Print(Expr), Expr(Expr),
+    Block(Vec<Stmt>), If(Expr, Box<Stmt>, Option<Box<Stmt>>), While(Expr, Box<Stmt>),
+}
+pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
+    if !matches!(tokens.last().map(|t| &t.kind), Some(Kind::Eof)) {
+        return Err(Diagnostic::new(Span { start: 0, end: 0 }, "missing EOF token"));
+    }
+    let mut p = Parser { tokens, i: 0, depth: 0 };
+    let mut stmts = Vec::new();
+    while !p.at(&Kind::Eof) { stmts.push(p.statement()?); }
+    Ok(stmts)
+}
+struct Parser { tokens: Vec<Token>, i: usize, depth: u16 }
+impl Parser {
+    fn current(&self) -> &Token { &self.tokens[self.i] }
+    fn at(&self, kind: &Kind) -> bool { std::mem::discriminant(&self.current().kind) == std::mem::discriminant(kind) }
+    fn next(&mut self) -> Token {
+        let t = self.current().clone();
+        if self.i + 1 < self.tokens.len() { self.i += 1; }
+        t
+    }
+    fn eat(&mut self, kind: &Kind) -> bool { if self.at(kind) { self.next(); true } else { false } }
+    fn expect(&mut self, kind: &Kind) -> Result<Token, Diagnostic> {
+        if self.at(kind) { Ok(self.next()) } else { Err(Diagnostic::new(self.current().span, format!("expected {kind:?}"))) }
+    }
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
+        if self.depth >= 128 { return Err(Diagnostic::new(self.current().span, "nesting limit exceeded")); }
+        self.depth += 1; let result = f(self); self.depth -= 1; result
+    }
+    fn statement(&mut self) -> Result<Stmt, Diagnostic> { self.nested(Self::statement_inner) }
+    fn block(&mut self) -> Result<Stmt, Diagnostic> {
+        let start = self.expect(&Kind::LBrace)?.span.start;
+        let mut stmts = Vec::new();
+        while !self.at(&Kind::RBrace) {
+            if self.at(&Kind::Eof) { return Err(Diagnostic::new(self.current().span, "unclosed block")); }
+            stmts.push(self.statement()?);
+        }
+        let end = self.next().span.end;
+        Ok(Stmt { kind: StmtKind::Block(stmts), span: Span { start, end } })
+    }
+    fn statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
+        let start = self.current().span.start;
+        if self.at(&Kind::LBrace) { return self.block(); }
+        let kind = match self.current().kind.clone() {
+            Kind::If => {
+                self.next(); let condition = self.expr(0)?;
+                let yes = Box::new(self.block()?);
+                let no = if self.eat(&Kind::Else) { Some(Box::new(self.block()?)) } else { None };
+                return Ok(Stmt { span: Span { start, end: no.as_ref().map_or(yes.span.end, |s| s.span.end) }, kind: StmtKind::If(condition, yes, no) });
+            }
+            Kind::While => {
+                self.next(); let condition = self.expr(0)?;
+                let body = Box::new(self.block()?);
+                return Ok(Stmt { span: Span { start, end: body.span.end }, kind: StmtKind::While(condition, body) });
+            }
+            Kind::IntTy | Kind::FloatTy | Kind::BoolTy | Kind::CharTy | Kind::Let => {
+                let ty = match self.next().kind { Kind::IntTy => Some(Type::Int), Kind::FloatTy => Some(Type::Float), Kind::BoolTy => Some(Type::Bool), Kind::CharTy => Some(Type::Char), _ => None };
+                let tok = self.next();
+                let Kind::Ident(name) = tok.kind else { return Err(Diagnostic::new(tok.span, "expected variable name")); };
+                let init = if self.eat(&Kind::Assign) { Some(self.expr(0)?) } else { None };
+                StmtKind::Declare(ty, name, init)
+            }
+            Kind::Print => { self.next(); self.expect(&Kind::LParen)?; let e = self.expr(0)?; self.expect(&Kind::RParen)?; StmtKind::Print(e) }
+            Kind::Ident(name) if matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(Kind::Assign)) => {
+                self.next(); self.next(); StmtKind::Assign(name, self.expr(0)?)
+            }
+            _ => StmtKind::Expr(self.expr(0)?),
+        };
+        let end = self.expect(&Kind::Semi)?.span.end;
+        Ok(Stmt { kind, span: Span { start, end } })
+    }
+    fn expr(&mut self, min: u8) -> Result<Expr, Diagnostic> { self.nested(|p| p.expr_inner(min)) }
+    fn expr_inner(&mut self, min: u8) -> Result<Expr, Diagnostic> {
+        let tok = self.next();
+        let kind = match tok.kind {
+            Kind::Int(v) => ExprKind::Literal(Value::Int(v)), Kind::Float(v) => ExprKind::Literal(Value::Float(v)),
+            Kind::Bool(v) => ExprKind::Literal(Value::Bool(v)), Kind::Char(v) => ExprKind::Literal(Value::Char(v)),
+            Kind::Ident(v) => ExprKind::Name(v),
+            Kind::Minus | Kind::Bang => {
+                let op = if tok.kind == Kind::Minus { Op::Neg } else { Op::Not };
+                let e = self.expr(7)?; let span = Span { start: tok.span.start, end: e.span.end };
+                let mut lhs = Expr { kind: ExprKind::Unary(op, Box::new(e)), span };
+                return self.binary_tail(&mut lhs, min);
+            }
+            Kind::LParen => {
+                let mut e = self.expr(0)?; let end = self.expect(&Kind::RParen)?.span.end;
+                e.span = Span { start: tok.span.start, end };
+                return self.binary_tail(&mut e, min);
+            }
+            _ => return Err(Diagnostic::new(tok.span, "expected expression")),
+        };
+        let mut lhs = Expr { kind, span: tok.span };
+        self.binary_tail(&mut lhs, min)
+    }
+    fn binary_tail(&mut self, lhs: &mut Expr, min: u8) -> Result<Expr, Diagnostic> {
+        let mut count = 0;
+        while let Some((op, precedence)) = binary(&self.current().kind) {
+            if precedence < min { break; }
+            count += 1;
+            if count > 128 { return Err(Diagnostic::new(self.current().span, "expression chain too long")); }
+            self.next();
+            let rhs = self.expr(precedence + 1)?;
+            let span = Span { start: lhs.span.start, end: rhs.span.end };
+            *lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs.clone()), Box::new(rhs)), span };
+        }
+        Ok(lhs.clone())
+    }
+}
+fn binary(k: &Kind) -> Option<(Op, u8)> {
+    Some(match k {
+        Kind::Or => (Op::Or, 1), Kind::And => (Op::And, 2),
+        Kind::Eq => (Op::Eq, 3), Kind::Ne => (Op::Ne, 3),
+        Kind::Lt => (Op::Lt, 4), Kind::Le => (Op::Le, 4), Kind::Gt => (Op::Gt, 4), Kind::Ge => (Op::Ge, 4),
+        Kind::Plus => (Op::Add, 5), Kind::Minus => (Op::Sub, 5),
+        Kind::Star => (Op::Mul, 6), Kind::Slash => (Op::Div, 6), Kind::Percent => (Op::Rem, 6), _ => return None,
+    })
+}

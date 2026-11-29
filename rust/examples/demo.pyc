@@ -1,0 +1,13 @@
+# Original brace/semicolon syntax, extended with control flow.
+{
+    int x;
+    float y;
+    x = 1;
+    y = 3.14;
+    let total = x + y;
+    print(total);
+    while x < 5 {
+        x = x + 1;
+    }
+    print(x);
+}
