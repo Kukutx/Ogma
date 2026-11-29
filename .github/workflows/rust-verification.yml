@@ -19,3 +19,5 @@ jobs:
       - run: cargo run -p pyc-cli -- check examples/demo.pyc
       - run: cargo run -p pyc-cli -- emit examples/demo.pyc
       - run: cargo run -p pyc-cli -- run examples/demo.pyc
+      - run: cargo run -p pyc-cli -- build examples/functions.pyc functions.pycb
+      - run: cargo run -p pyc-cli -- exec functions.pycb

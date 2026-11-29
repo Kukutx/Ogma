@@ -1,3 +1,4 @@
+pub mod codec;
 use pyc_diagnostics::{Diagnostic, Span};
 pub use pyc_syntax::parser::{Op, Value, Type};
 #[derive(Debug, Clone, Copy)]

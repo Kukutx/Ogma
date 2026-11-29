@@ -1,0 +1,97 @@
+//! Versioned little-endian module encoding. Decoding always re-verifies bytecode.
+use super::{Body, Instruction, Located, Op, Program, Type, Value, VerifyLimits, Diagnostic, Span, Backend};
+pub const MAX_MODULE_BYTES:usize=32*1024*1024;
+const MAGIC:&[u8;8]=b"PYCBC\x01\x00\x00";
+const MAX_NAME:usize=4096;
+fn err(message:&str)->Diagnostic {Diagnostic::new(Span{start:0,end:0},message)}
+fn u32_value(v:usize)->Result<u32,Diagnostic>{u32::try_from(v).map_err(|_|err("module field exceeds u32"))}
+fn put(out:&mut Vec<u8>,v:usize)->Result<(),Diagnostic>{out.extend_from_slice(&u32_value(v)?.to_le_bytes());Ok(())}
+fn type_code(t:Type)->u8 {match t{Type::Int=>1,Type::Float=>2,Type::Bool=>3,Type::Char=>4}}
+fn decode_type(t:u8)->Result<Type,Diagnostic>{match t{1=>Ok(Type::Int),2=>Ok(Type::Float),3=>Ok(Type::Bool),4=>Ok(Type::Char),_=>Err(err("unknown type code"))}}
+fn op_code(o:Op)->u64{match o{Op::Add=>1,Op::Sub=>2,Op::Mul=>3,Op::Div=>4,Op::Rem=>5,Op::Eq=>6,Op::Ne=>7,Op::Lt=>8,Op::Le=>9,Op::Gt=>10,Op::Ge=>11,Op::And=>12,Op::Or=>13,Op::Neg=>14,Op::Not=>15}}
+fn decode_op(o:u64)->Result<Op,Diagnostic>{Ok(match o{1=>Op::Add,2=>Op::Sub,3=>Op::Mul,4=>Op::Div,5=>Op::Rem,6=>Op::Eq,7=>Op::Ne,8=>Op::Lt,9=>Op::Le,10=>Op::Gt,11=>Op::Ge,12=>Op::And,13=>Op::Or,14=>Op::Neg,15=>Op::Not,_=>return Err(err("unknown operator"))})}
+fn encode_instruction(i:Instruction)->(u8,u64){
+    use Instruction::*;
+    match i{
+        Push(Value::Int(v))=>(1,v as u64),Push(Value::Float(v))=>(2,v.to_bits()),Push(Value::Bool(v))=>(3,u64::from(v)),Push(Value::Char(v))=>(4,v as u64),
+        Load(v)=>(5,v as u64),Store(v)=>(6,v as u64),Promote=>(7,0),Unary(v)=>(8,op_code(v)),Binary(v)=>(9,op_code(v)),
+        Jump(v)=>(10,v as u64),JumpFalse(v)=>(11,v as u64),Pop=>(12,0),Print=>(13,0),Call(v)=>(14,v as u64),Return=>(15,0),Trap=>(16,0),Halt=>(17,0),
+    }
+}
+fn decode_instruction(tag:u8,v:u64)->Result<Instruction,Diagnostic>{
+    use Instruction::*;
+    let index=||usize::try_from(v).map_err(|_|err("index exceeds platform size"));
+    Ok(match tag{
+        1=>Push(Value::Int(v as i64)),2=>Push(Value::Float(f64::from_bits(v))),
+        3 if v<=1=>Push(Value::Bool(v==1)),4=>Push(Value::Char(u32::try_from(v).ok().and_then(char::from_u32).ok_or_else(||err("invalid character"))?)),
+        5=>Load(index()?),6=>Store(index()?),7 if v==0=>Promote,8=>Unary(decode_op(v)?),9=>Binary(decode_op(v)?),
+        10=>Jump(index()?),11=>JumpFalse(index()?),12 if v==0=>Pop,13 if v==0=>Print,14=>Call(index()?),15 if v==0=>Return,16 if v==0=>Trap,17 if v==0=>Halt,
+        _=>return Err(err("unknown opcode or invalid operand")),
+    })
+}
+pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
+    let mut size=12usize;
+    for body in program.bodies(){
+        if body.name.len()>MAX_NAME || body.params.len()>128{return Err(err("module metadata exceeds limit"));}
+        size=size.checked_add(17).and_then(|n|n.checked_add(body.name.len())).and_then(|n|n.checked_add(body.params.len())).and_then(|n|n.checked_add(body.code.len().checked_mul(17)?)).ok_or_else(||err("module size overflow"))?;
+        if size>MAX_MODULE_BYTES{return Err(err("module size limit exceeded"));}
+    }
+    let mut out=Vec::with_capacity(size);
+    out.extend_from_slice(MAGIC);put(&mut out,program.bodies().len())?;
+    for body in program.bodies(){
+        put(&mut out,body.name.len())?;out.extend_from_slice(body.name.as_bytes());
+        put(&mut out,body.params.len())?;out.extend(body.params.iter().copied().map(type_code));
+        out.push(body.result.map_or(0,type_code));put(&mut out,body.slots)?;put(&mut out,body.code.len())?;
+        for loc in &body.code{
+            if loc.span.start>loc.span.end{return Err(err("invalid source span"));}
+            let (tag,v)=encode_instruction(loc.instruction);
+            out.push(tag);out.extend_from_slice(&v.to_le_bytes());put(&mut out,loc.span.start)?;put(&mut out,loc.span.end)?;
+        }
+    }
+    Ok(out)
+}
+struct Reader<'a>{bytes:&'a[u8],pos:usize}
+impl<'a> Reader<'a>{
+    fn take(&mut self,n:usize)->Result<&'a[u8],Diagnostic>{
+        let end=self.pos.checked_add(n).ok_or_else(||err("module length overflow"))?;
+        let b=self.bytes.get(self.pos..end).ok_or_else(||err("truncated module"))?;self.pos=end;Ok(b)
+    }
+    fn byte(&mut self)->Result<u8,Diagnostic>{Ok(self.take(1)?[0])}
+    fn u32(&mut self)->Result<usize,Diagnostic>{Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)}
+    fn u64(&mut self)->Result<u64,Diagnostic>{Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))}
+}
+pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
+    if bytes.len()>MAX_MODULE_BYTES{return Err(err("module size limit exceeded"));}
+    let mut r=Reader{bytes,pos:0};
+    if r.take(8)?!=MAGIC{return Err(err("invalid module magic or version"));}
+    let count=r.u32()?;
+    if !(1..=4096).contains(&count){return Err(err("invalid body count"));}
+    let mut bodies=Vec::with_capacity(count);
+    let mut total=0usize;
+    for _ in 0..count{
+        let n=r.u32()?;if n>MAX_NAME{return Err(err("name limit exceeded"));}
+        let name=std::str::from_utf8(r.take(n)?).map_err(|_|err("invalid UTF-8 name"))?.to_owned();
+        let n=r.u32()?;if n>128{return Err(err("parameter limit exceeded"));}
+        let params=r.take(n)?.iter().map(|t|decode_type(*t)).collect::<Result<Vec<_>,_>>()?;
+        let result=match r.byte()?{0=>None,t=>Some(decode_type(t)?)};
+        let slots=r.u32()?;if slots>limits.slots{return Err(err("slot limit exceeded"));}
+        let n=r.u32()?;
+        total=total.checked_add(n).ok_or_else(||err("instruction count overflow"))?;
+        if n==0 || total>limits.instructions || n>r.bytes.len().saturating_sub(r.pos)/17{return Err(err("invalid instruction count"));}
+        let mut code=Vec::with_capacity(n);
+        for _ in 0..n{
+            let tag=r.byte()?;let payload=r.u64()?;
+            let start=r.u32()?;let end=r.u32()?;
+            if start>end{return Err(err("invalid source span"));}
+            code.push(Located{instruction:decode_instruction(tag,payload)?,span:Span{start,end}});
+        }
+        bodies.push(Body{name,params,result,code,slots});
+    }
+    if r.pos!=bytes.len(){return Err(err("trailing module bytes"));}
+    Program::module(bodies,limits)
+}
+pub struct BinaryBackend;
+impl Backend for BinaryBackend{
+    type Output=Vec<u8>;type Error=Diagnostic;
+    fn emit(&self,program:&Program)->Result<Vec<u8>,Diagnostic>{encode(program)}
+}

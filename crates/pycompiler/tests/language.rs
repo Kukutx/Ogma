@@ -51,3 +51,17 @@ fn functions_reject_invalid_contracts() {
     let e=pycompiler::vm::execute_with_limits(&p,pycompiler::vm::Limits{call_depth:4,..Default::default()}).unwrap_err();
     assert!(e.message.contains("call depth"));
 }
+
+#[test]
+fn portable_module_roundtrip_and_malformed_input(){
+    use pycompiler::bytecode::{codec,VerifyLimits};
+    let p=compile("fn f(n: int) -> int {if n == 0 {return 1;} return n*f(n-1);} print(f(5));").unwrap();
+    let bytes=codec::encode(&p).unwrap();
+    let decoded=codec::decode(&bytes,VerifyLimits::default()).unwrap();
+    assert_eq!(codec::encode(&decoded).unwrap(),bytes);
+    assert_eq!(pycompiler::vm::execute(&decoded,1000).unwrap().output,vec![Value::Int(120)]);
+    for n in 0..bytes.len(){assert!(codec::decode(&bytes[..n],VerifyLimits::default()).is_err(),"truncation at {n}");}
+    let mut bad=bytes.clone();bad[5]=255;assert!(codec::decode(&bad,VerifyLimits::default()).is_err());
+    let mut bad=bytes.clone();bad.push(0);assert!(codec::decode(&bad,VerifyLimits::default()).is_err());
+    assert!(codec::decode(&bytes,VerifyLimits{instructions:1,..Default::default()}).is_err());
+}

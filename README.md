@@ -17,7 +17,7 @@ cargo run -p pyc-cli -- emit examples/demo.pyc
 - pycompiler: public integration facade.
 - cli: bounded input and command-line adapter.
 
-The language currently supports typed/inferred variables, scope, arithmetic, boolean expressions, loops, branches and print. The bytecode verifier validates jumps, slot indexes, stack heights and instruction forms; runtime checks operand types, initialization, arithmetic and resource bounds. This is not a security sandbox for hostile multi-tenant code: process isolation and external memory/CPU limits are still required. No stable bytecode serialization or ABI is promised.
+The language currently supports typed/inferred variables, scope, arithmetic, boolean expressions, loops, branches and print. The bytecode verifier validates jumps, slot indexes, stack heights and instruction forms; runtime checks operand types, initialization, arithmetic and resource bounds. This is not a security sandbox for hostile multi-tenant code: process isolation and external memory/CPU limits are still required. A versioned portable bytecode format is available; native ABI compatibility is not promised.
 
 See [architecture](docs/architecture.md) for boundaries and outstanding work.
 
@@ -30,3 +30,6 @@ fn factorial(n: int) -> int {
 print(factorial(6));
 ```
 Module-scope functions have typed parameters and returns, forward calls, recursion, separate local frames and a configurable call-depth limit. Function bodies cannot capture entry locals. All reachable paths must return or loop. The verifier checks each function independently; the VM checks argument and return types and aggregate slot/operand limits.
+
+## Portable artifacts
+`cargo run -p pyc-cli -- build examples/functions.pyc functions.pycb` writes a new module; `cargo run -p pyc-cli -- exec functions.pycb` loads, verifies and executes it without the source. Existing output files are not overwritten. The module format has explicit magic/version, little-endian fields and bounded decoding.
