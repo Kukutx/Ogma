@@ -163,3 +163,39 @@ fn host_result_contracts(){
     assert!(compile("extern fn x(a: int,a: int) -> int;").is_err());
     assert!(compile("{extern fn x() -> int;}").is_err());
 }
+
+#[test]
+fn resumable_sessions_match_one_shot_and_keep_metrics(){
+    use pycompiler::vm::{self,Limits,Session,Progress,host::Deny};
+    let p=compile("fn fact(n: int) -> int {if n<=1 {return 1;} return n*fact(n-1);} print(fact(6)); print([1,2,3]);").unwrap();
+    let expected=vm::execute(&p,1000).unwrap();
+    for slice in [1,2,7,128]{
+        let mut out=Vec::new();let mut host=Deny;
+        let mut session=Session::new(&p,Limits{fuel:1000,..Default::default()},&mut out,&mut host).unwrap();
+        assert_eq!(session.run_slice(0),Ok(Progress::Paused));
+        assert_eq!(session.metrics().steps,0);
+        while session.run_slice(slice).unwrap()==Progress::Paused{}
+        let metrics=session.metrics();
+        assert_eq!(metrics.steps,expected.steps);assert_eq!(metrics.calls,6);
+        assert_eq!(metrics.peak_call_depth,6);assert_eq!(metrics.output_values,2);
+        assert_eq!(metrics.array_alloc_elements,3);
+        assert_eq!(session.run_slice(1),Ok(Progress::Halted));assert_eq!(session.metrics(),metrics);
+        drop(session);assert_eq!(out,expected.output);
+    }
+}
+#[test]
+fn session_errors_are_terminal_and_fuel_is_global(){
+    use pycompiler::vm::{Limits,Session,Progress,host::Deny};
+    let p=compile("print(1); while true {}").unwrap();
+    let mut out=Vec::new();let mut host=Deny;
+    let mut s=Session::new(&p,Limits{fuel:7,..Default::default()},&mut out,&mut host).unwrap();
+    assert_eq!(s.run_slice(3),Ok(Progress::Paused));assert_eq!(s.run_slice(4),Ok(Progress::Paused));
+    let err=s.run_slice(1).unwrap_err();assert!(err.message.contains("instruction budget exhausted"));
+    assert_eq!(s.run_slice(999).unwrap_err(),err);assert_eq!(s.metrics().steps,7);drop(s);assert_eq!(out,vec![Value::Int(1)]);
+    use pycompiler::{bytecode::{HostSignature,Type},vm::host::Registry};
+    let p=compile("extern fn fail() -> int; print(fail());").unwrap();
+    let mut count=0;let mut host=Registry::new();host.register(HostSignature{name:"fail".into(),params:vec![],result:Type::Int},|_|{count+=1;Err("denied".into())}).unwrap();
+    let mut out=Vec::new();let mut s=Session::new(&p,Limits::default(),&mut out,&mut host).unwrap();
+    let e=s.run_slice(100).unwrap_err();assert_eq!(s.run_slice(100).unwrap_err(),e);assert_eq!(s.metrics().host_calls,1);
+    drop(s);drop(host);assert_eq!(count,1);
+}
