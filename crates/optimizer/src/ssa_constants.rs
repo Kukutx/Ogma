@@ -25,14 +25,14 @@ impl Fact{
         }
     }
 }
-enum Equation{Seed(Fact),Copy(usize),Promote(usize),Unary(Op,usize),Binary(Op,[usize;2]),Merge(Vec<usize>),Edge{inputs:[usize;2],when:bool},Gate([usize;2])}
+enum Equation{Seed(Fact),Copy(usize),Promote(usize),Unary(Op,usize),Binary(Op,[usize;2]),Merge(Vec<usize>,Fact),Edge{inputs:[usize;2],when:bool},Gate([usize;2])}
 impl Equation{
     fn inputs(&self)->&[usize]{
         match self{
             Self::Seed(_)=>&[],
             Self::Copy(a)|Self::Promote(a)|Self::Unary(_,a)=>std::slice::from_ref(a),
             Self::Binary(_,args)|Self::Gate(args)|Self::Edge{inputs:args,..}=>args,
-            Self::Merge(args)=>args,
+            Self::Merge(args,_)=>args,
         }
     }
     fn evaluate(&self,facts:&[Fact])->Fact{
@@ -45,7 +45,7 @@ impl Equation{
                 (Fact::Known(a),Fact::Known(b))=>eval::binary(*op,a.value(),b.value()).ok().map_or(Fact::Varying,|v|Fact::literal(&v)),
                 _=>Fact::Pending,
             },
-            Self::Merge(args)=>args.iter().fold(Fact::Pending,|f,&a|f.merge(facts[a])),
+            Self::Merge(_,accumulated)=>*accumulated,
             Self::Edge{inputs:[source,condition],when}=>{
                 if facts[*source]==Fact::Pending{return Fact::Pending;}
                 match facts[*condition]{
@@ -82,7 +82,7 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
     for (i,b) in ssa.blocks.iter().enumerate(){
         charge(&mut work,b.arguments.len().checked_add(1)?)?;
         block_at[b.id]=Some(i);
-        for &arg in &b.arguments{eqs[stack_id(arg)]=Equation::Merge(Vec::new());}
+        for &arg in &b.arguments{eqs[stack_id(arg)]=Equation::Merge(Vec::new(),Fact::Pending);}
     }
     let mut activation=Vec::new();
     let mut edge_nodes=Vec::new();
@@ -91,7 +91,7 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
         // executable. A condition changing from constant to varying can
         // activate more edges, but never retract an executable edge.
         for block in &ssa.blocks{
-            let eq=if block.id==0{Equation::Seed(Fact::Known(Constant::Bool(true)))}else{Equation::Merge(Vec::new())};
+            let eq=if block.id==0{Equation::Seed(Fact::Known(Constant::Bool(true)))}else{Equation::Merge(Vec::new(),Fact::Pending)};
             activation.push(add_equation(&mut eqs,eq,&mut work)?);
             edge_nodes.push([None;2]);
         }
@@ -107,7 +107,7 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
                 edge_nodes[i][j]=Some(node);
                 let target=block_at[edge.target]?;
                 if target!=0{
-                    let Equation::Merge(inputs)=&mut eqs[activation[target]]else{return None;};
+                    let Equation::Merge(inputs,_)=&mut eqs[activation[target]]else{return None;};
                     inputs.push(node);
                 }
             }
@@ -126,7 +126,7 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
             }else{incoming.value};
             inputs.push(value);
         }
-        eqs[phi.value]=Equation::Merge(inputs);
+        eqs[phi.value]=Equation::Merge(inputs,Fact::Pending);
     }
     for (i,block) in ssa.blocks.iter().enumerate(){
         for op in &block.operations{
@@ -157,36 +157,12 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
                 let input=if conditional{
                     add_equation(&mut eqs,Equation::Gate([edge_nodes[i][j]?,stack_id(input)]),&mut work)?
                 }else{stack_id(input)};
-                let Equation::Merge(inputs)=&mut eqs[stack_id(arg)]else{return None;};
+                let Equation::Merge(inputs,_)=&mut eqs[stack_id(arg)]else{return None;};
                 inputs.push(input);
             }
         }
     }
-    // Reverse def-use edges drive the solver. Each lattice cell changes
-    // at most twice (pending -> known -> varying); no recursive walks.
-    let count=eqs.len();
-    let mut users=vec![Vec::<usize>::new();count];
-    let mut edges=0usize;
-    for (node,equation) in eqs.iter().enumerate(){
-        let inputs=equation.inputs();
-        edges=edges.checked_add(inputs.len()).filter(|n|*n<=MAX_EDGES)?;
-        charge(&mut work,inputs.len().checked_add(1)?)?;
-        for &input in inputs{users[input].push(node);}
-    }
-    let mut facts=vec![Fact::Pending;count];
-    let mut pending:Vec<_>=(0..count).rev().collect();
-    let mut queued=vec![true;count];
-    while let Some(node)=pending.pop(){
-        queued[node]=false;
-        charge(&mut work,eqs[node].inputs().len().checked_add(1)?)?;
-        let next=facts[node].merge(eqs[node].evaluate(&facts));
-        if next==facts[node]{continue;}
-        facts[node]=next;
-        charge(&mut work,users[node].len())?;
-        for &user in &users[node]{
-            if !queued[user]{queued[user]=true;pending.push(user);}
-        }
-    }
+    let facts=solve(&mut eqs,&mut work)?;
     // In a verified reachable graph, every real definition has an initial
     // source. If anything remains unresolved, do not trust partial facts.
     if !conditional&&facts.contains(&Fact::Pending){return None;}
@@ -213,6 +189,46 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
         }
     }
     Some(changes)
+}
+// Reverse def-use edges drive the solver. Each lattice cell changes
+// at most twice (pending -> known -> varying). A merge accumulates changes
+// as its inputs notify it; monotonicity makes rescanning old inputs redundant.
+// Each incoming edge is processed at most twice during propagation, even
+// at a join with thousands of predecessors.
+fn solve(eqs:&mut[Equation],work:&mut usize)->Option<Vec<Fact>>{
+    let count=eqs.len();
+    let mut users=vec![Vec::<usize>::new();count];
+    let mut edges=0usize;
+    for (node,equation) in eqs.iter().enumerate(){
+        let inputs=equation.inputs();
+        edges=edges.checked_add(inputs.len()).filter(|n|*n<=MAX_EDGES)?;
+        charge(work,inputs.len().checked_add(1)?)?;
+        for &input in inputs{users[input].push(node);}
+    }
+    let mut facts=vec![Fact::Pending;count];
+    let mut pending:Vec<_>=(0..count).rev().collect();
+    let mut queued=vec![true;count];
+    while let Some(node)=pending.pop(){
+        queued[node]=false;
+        // Merge evaluation is constant-time: input visits are charged when
+        // constructing and traversing the reverse dependency edges.
+        let evaluation=if matches!(&eqs[node],Equation::Merge(..)){1}
+            else{eqs[node].inputs().len().checked_add(1)?};
+        charge(work,evaluation)?;
+        let next=facts[node].merge(eqs[node].evaluate(&facts));
+        if next==facts[node]{continue;}
+        facts[node]=next;
+        charge(work,users[node].len())?;
+        for &user in &users[node]{
+            if let Equation::Merge(_,accumulated)=&mut eqs[user]{
+                let merged=accumulated.merge(next);
+                if merged==*accumulated{continue;}
+                *accumulated=merged;
+            }
+            if !queued[user]{queued[user]=true;pending.push(user);}
+        }
+    }
+    Some(facts)
 }
 /// Opt-in sparse SSA constant propagation. Only local loads are replaced;
 /// the defining instructions, traps/faults, calls, and control flow remain.
@@ -284,6 +300,32 @@ mod tests{
             assert!(matches!(q.instructions()[dead+3].instruction,Push(Value::Int(42))));
             assert_eq!(q.instructions().len(),p.instructions().len());
         }
+    }
+    #[test]fn high_fanin_merges_use_incremental_edge_updates(){
+        let count=4096usize;
+        // Put the merge before the seeds to force its initial evaluation
+        // before any input. A full-input scan on each notification is quadratic.
+        for varying in [false,true]{
+            let mut eqs=vec![Equation::Merge((1..=count).collect(),Fact::Pending)];
+            for i in 0..count{
+                let value=if varying&&i==count-1{9}else{7};
+                eqs.push(Equation::Seed(Fact::Known(Constant::Int(value))));
+            }
+            let mut work=count*8;
+            let facts=solve(&mut eqs,&mut work).unwrap();
+            assert_eq!(facts[0],if varying{Fact::Varying}else{Fact::Known(Constant::Int(7))});
+            assert!(work>0);
+        }
+        // A late varying update from a cyclic merge must propagate through
+        // another merge rather than freezing its earlier known value.
+        let mut eqs=vec![
+            Equation::Merge(vec![1,2],Fact::Pending),
+            Equation::Seed(Fact::Known(Constant::Int(1))),
+            Equation::Merge(vec![0,3],Fact::Pending),
+            Equation::Seed(Fact::Known(Constant::Int(2))),
+        ];
+        let facts=solve(&mut eqs,&mut 100).unwrap();
+        assert_eq!(facts[0],Fact::Varying);assert_eq!(facts[2],Fact::Varying);
     }
     #[test]fn conditional_merges_ignore_only_proven_unexecutable_edges(){
         use Instruction::*;

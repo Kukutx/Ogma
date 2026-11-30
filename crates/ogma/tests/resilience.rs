@@ -45,6 +45,32 @@ fn generated_programs_preserve_values_faults_and_spans_after_optimization(){
         assert_eq!(codec::encode(&ogma::compile_named("generated.ogm",&source).unwrap()).unwrap(),codec::encode(&p).unwrap());
     }
 }
+#[test]
+fn generated_branch_and_loop_programs_preserve_values_and_faults_across_sparse_passes(){
+    use ogma::optimizer::{self,SsaConstants,SsaConditionalConstants,ConstantFold,ControlFlowSimplify};
+    for seed in 0..128{
+        let mut rng=Rng(seed);
+        let expr=expression(&mut rng,3);
+        let other=expression(&mut rng,2);
+        // A local phi, a loop-carried induction value, and an infeasible
+        // branch all participate. Arithmetic faults in reachable arms must
+        // retain their original diagnostic and must not be optimized away.
+        let condition=if seed%2==0{"true"}else{"false"};
+        let source=format!("fn f()->int {{ let mut value=0; if {condition} {{ value={expr}; }} else {{ value={other}; }} for i in 0..3 {{ value=value+i; }} return value; }} print(f());");
+        let p=ogma::compile_named("generated-flow.ogm",&source).unwrap_or_else(|e|panic!("seed {seed}: {e}: {source}"));
+        let expected=outcome(&p);
+        let limits=VerifyLimits::default();
+        for passes in [
+            [&SsaConstants as &dyn optimizer::Pass,&ConstantFold,&ControlFlowSimplify],
+            [&SsaConditionalConstants as &dyn optimizer::Pass,&ConstantFold,&ControlFlowSimplify],
+        ]{
+            let q=optimizer::optimize(&p,&passes,limits).unwrap();
+            assert_eq!(outcome(&q),expected,"seed {seed}: {source}");
+            let restored=codec::decode(&codec::encode(&q).unwrap(),limits).unwrap();
+            assert_eq!(outcome(&restored),expected,"seed {seed}: {source}");
+        }
+    }
+}
 fn inspect_artifact(bytes:&[u8]){
     let limits=VerifyLimits{instructions:512,slots:128,stack:128};
     if let Ok(p)=codec::decode(bytes,limits){
