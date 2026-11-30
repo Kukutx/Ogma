@@ -667,3 +667,28 @@ fn constant_propagation_respects_branch_joins_loops_and_faults(){
         assert_eq!(outcome(&p),outcome(&q),"{src}");
     }
 }
+
+#[test]
+fn shared_host_arguments_are_metered_before_each_callback(){
+    use ogma::{bytecode::{HostSignature,Type,Scalar},vm::{self,Limits,Session,host::Registry}};
+    let source=format!("extern fn inspect(a:string[][])->int; let a=[\"{}\"]; let b=[a,a]; print(inspect(b)); print(inspect(b));","x".repeat(128));
+    let p=compile(&source).unwrap();
+    let mut calls=0;
+    let mut host=Registry::new();
+    host.register(HostSignature{name:"inspect".into(),params:vec![Type::array_of(Type::Array(Scalar::String)).unwrap()],result:Type::Int},|args|{
+        calls+=1;
+        let Value::Array(a)=&args[0]else{return Err("invalid argument".into());};
+        assert_eq!((a.string_bytes(),a.logical_elements()),(256,4));
+        Ok(Value::Int(42))
+    }).unwrap();
+    let mut out=Vec::new();
+    let mut s=Session::new(&p,Limits{work:400,..Default::default()},&mut out,&mut host).unwrap();
+    let e=s.run_slice(1000).unwrap_err();
+    assert!(e.message.contains("work budget"));assert_eq!(s.metrics().host_calls,1);
+    assert_eq!(s.run_slice(1000).unwrap_err(),e);drop(s);
+    assert_eq!(out,vec![Value::Int(42)]);
+    let mut out=Vec::new();
+    vm::execute_with_host(&p,Limits::default(),&mut out,&mut host).unwrap();
+    assert_eq!(out,vec![Value::Int(42),Value::Int(42)]);
+    drop(host);assert_eq!(calls,3);
+}

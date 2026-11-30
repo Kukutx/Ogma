@@ -186,7 +186,15 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 if self.stack[start..].iter().zip(&sig.params).any(|(v,t)|v.ty()!=*t){return Err(err("host argument type mismatch"));}
                 // Reject a call whose result cannot fit before invoking the host.
                 if start>=self.limits.stack{return Err(err("operand stack limit exceeded"));}
-                self.metrics.work=charge(self.metrics.work,sig.params.len(),self.limits.work).ok_or_else(||err("work budget exhausted"))?;
+                // The logical size of arguments crosses the host boundary on
+                // every call, even when immutable backing is shared. Charge
+                // before invoking a callback that may have external effects.
+                let mut cost=sig.params.len();
+                for arg in &self.stack[start..]{
+                    let (bytes,elements)=host::cost(arg).map_err(err)?;
+                    cost=cost.checked_add(bytes).and_then(|n|n.checked_add(elements)).ok_or_else(||err("host work overflow"))?;
+                }
+                self.metrics.work=charge(self.metrics.work,cost,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 self.metrics.host_calls+=1;
                 let value=self.host.call(sig,&self.stack[start..]).map_err(|message|Diagnostic::new(loc.span,format!("host call: {message}")))?;
                 if value.ty()!=sig.result{return Err(err("host return type mismatch"));}
