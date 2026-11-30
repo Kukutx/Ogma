@@ -39,7 +39,7 @@ impl State{
         Some(changed)
     }
 }
-fn charge(work:&mut usize,n:usize)->Option<()>{*work=work.checked_sub(n)?;Some(())}
+pub(crate) fn charge(work:&mut usize,n:usize)->Option<()>{*work=work.checked_sub(n)?;Some(())}
 /// The input is verified. Unknown values remain unknown; failed evaluation
 /// is never folded away. Calls cannot modify the current frame's locals.
 fn transfer(state:&mut State,instruction:&Instruction,bodies:&[Body],work:&mut usize)->Option<()>{
@@ -77,7 +77,8 @@ fn transfer(state:&mut State,instruction:&Instruction,bodies:&[Body],work:&mut u
 fn analyze(body:&Body,bodies:&[Body],graph:&Graph,work:&mut usize)->Option<Vec<Option<State>>>{
     let blocks=graph.blocks();
     if blocks.len()>MAX_CELLS||body.slots>MAX_CELLS{return None;}
-    charge(work,blocks.len().checked_add(body.slots)?)?;
+    // State slots and queued bits are separate dense block-index tables.
+    charge(work,blocks.len().checked_mul(2)?.checked_add(body.slots)?)?;
     let mut states=vec![None;blocks.len()];
     let mut retained=body.slots;
     states[0]=Some(State{locals:vec![None;body.slots],stack:Vec::new()});
@@ -143,15 +144,22 @@ pub struct ConstantPropagation;
 impl Pass for ConstantPropagation{
     fn name(&self)->&str{"constant-propagation"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
-        let mut work=MAX_WORK;
-        let changes:Vec<_>=program.bodies().iter().map(|body|replacements(body,program.bodies(),&mut work).unwrap_or_default()).collect();
-        if changes.iter().all(Vec::is_empty){program.check_limits(limits)?;return Ok(program.clone());}
-        let mut bodies=program.bodies().to_vec();
-        for (body,changes) in bodies.iter_mut().zip(changes){
-            for (pc,value) in changes{body.code[pc].instruction=Instruction::Push(value.value());}
-        }
-        verify_like(bodies,limits,program)
+        transform_with_budget(program,limits,MAX_WORK)
     }
+}
+fn transform_with_budget(program:&Program,limits:VerifyLimits,mut work:usize)->Result<Program,Diagnostic>{
+    if charge(&mut work,program.bodies().len()).is_none(){
+        program.check_limits(limits)?;return Ok(program.clone());
+    }
+    let changes:Vec<_>=program.bodies().iter().map(|body|replacements(body,program.bodies(),&mut work).unwrap_or_default()).collect();
+    if changes.iter().all(Vec::is_empty)||charge(&mut work,program.instruction_count()).is_none(){
+        program.check_limits(limits)?;return Ok(program.clone());
+    }
+    let mut bodies=program.bodies().to_vec();
+    for (body,changes) in bodies.iter_mut().zip(changes){
+        for (pc,value) in changes{body.code[pc].instruction=Instruction::Push(value.value());}
+    }
+    verify_like(bodies,limits,program)
 }
 #[cfg(test)]
 mod tests{
@@ -206,6 +214,30 @@ mod tests{
         assert!(replacements(body,p.bodies(),&mut exact).is_some());assert_eq!(exact,0);
         let mut short=consumed-1;
         assert!(replacements(body,p.bodies(),&mut short).is_none());
+    }
+    #[test]fn dense_indices_and_full_rewrite_are_admitted(){
+        use ogma_bytecode::Type;
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let limits=VerifyLimits::default();
+        let p=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:1,
+                code:vec![loc(Push(Value::Int(7))),loc(Store(0)),loc(Load(0)),loc(Print),loc(Halt)]},
+            Body{name:"untouched".into(),params:vec![],result:Some(Type::Int),slots:0,
+                code:vec![loc(Push(Value::Int(9))),loc(Return)]},
+        ],limits).unwrap();
+        let body=&p.bodies()[0];let graph=Graph::build(&body.code).unwrap();
+        let mut short=2*graph.blocks().len()+body.slots-1;
+        let before=short;
+        assert!(analyze(body,p.bodies(),&graph,&mut short).is_none());
+        assert_eq!(short,before);
+        let mut work=MAX_WORK;
+        assert_eq!(replacements(body,p.bodies(),&mut work).unwrap(),vec![(2,Constant::Int(7))]);
+        let cost=MAX_WORK-work+p.bodies().len()+p.instruction_count();
+        let short=transform_with_budget(&p,limits,cost-1).unwrap();
+        assert!(std::ptr::eq(p.bodies(),short.bodies()));
+        let full=transform_with_budget(&p,limits,cost).unwrap();
+        assert!(matches!(full.instructions()[2].instruction,Push(Value::Int(7))));
+        assert_eq!(full.bodies()[1].code.len(),2);
     }
     #[test]fn signed_zero_is_not_merged_as_an_equal_constant(){
         let mut a=State{locals:vec![Some(Constant::Float(0.0f64.to_bits()))],stack:vec![]};

@@ -41,7 +41,9 @@ impl Pass for ConstantFold{
         let mut work=propagation::MAX_WORK;
         let changes=program.bodies().iter().map(|body|{
             let replacements=propagation::replacements(body,program.bodies(),&mut work).unwrap_or_default();
-            if replacements.is_empty(){return fold_body(body);}
+            // Propagation's optional materialization shares its analysis
+            // allowance. Plain literal folding has its own existing path.
+            if replacements.is_empty()||propagation::charge(&mut work,body.code.len()).is_none(){return fold_body(body);}
             let mut changed=body.clone();
             for (pc,value) in replacements{changed.code[pc].instruction=Instruction::Push(value.value());}
             Ok(Some(fold_body(&changed)?.unwrap_or(changed)))
