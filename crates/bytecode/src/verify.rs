@@ -20,6 +20,11 @@ fn charge(work:&mut usize,n:usize,loc:&crate::Located)->Result<(),Diagnostic>{
     *work=work.checked_sub(n).ok_or_else(||Diagnostic::new(loc.span,"type analysis work limit exceeded"))?;
     Ok(())
 }
+fn filled<T:Clone>(len:usize,value:T,loc:&crate::Located)->Result<Vec<T>,Diagnostic>{
+    let mut buffer=Vec::new();
+    buffer.try_reserve_exact(len).map_err(|_|Diagnostic::new(loc.span,"type analysis storage capacity exceeded"))?;
+    buffer.resize(len,value);Ok(buffer)
+}
 pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usize)->Result<(usize,Vec<Option<Type>>),Diagnostic>{
     use Instruction::*;
     let code=&body.code;
@@ -32,15 +37,20 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
     charge(work,retained,&code[0])?;
     let graph=crate::cfg::Graph::build_with_remaining(code,work)?;
     let blocks=graph.blocks();
-    let mut states:Vec<Option<State>>=vec![None;blocks.len()];
-    let mut queued=vec![false;blocks.len()];
-    let mut initial=State{initialized:vec![0;words],stack:Vec::new()};
+    // Graph storage and dataflow state indices are independent. Admit
+    // both dense tables and parameter initialization before allocating.
+    let index_work=blocks.len().checked_mul(2).and_then(|n|n.checked_add(body.params.len()))
+        .ok_or_else(||Diagnostic::new(code[0].span,"type analysis work limit exceeded"))?;
+    charge(work,index_work,&code[0])?;
+    let mut states:Vec<Option<State>>=filled(blocks.len(),None,&code[0])?;
+    let mut queued=filled(blocks.len(),false,&code[0])?;
+    let mut initial=State{initialized:filled(words,0,&code[0])?,stack:Vec::new()};
     // Static slot types need only one table per body. Initialization is
     // a separate must-property; joins intersect bits, not type vectors.
-    let mut slot_types=vec![None;body.slots];
+    let mut slot_types=filled(body.slots,None,&code[0])?;
     for (i,ty) in body.params.iter().enumerate(){initial.insert(i);slot_types[i]=Some(*ty);}
     states[0]=Some(initial);
-    let mut pending=vec![0usize];queued[0]=true;
+    let mut pending=filled(1,0usize,&code[0])?;queued[0]=true;
     let mut max_stack=0;
     while let Some(id)=pending.pop(){
         queued[id]=false;
@@ -143,8 +153,38 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                     .ok_or_else(||Diagnostic::new(loc.span,"type analysis memory limit exceeded"))?;
                 states[next]=Some(state.clone());true
             };
-            if changed&&!queued[next]{queued[next]=true;pending.push(next);}
+            if changed&&!queued[next]{
+                pending.try_reserve(1).map_err(|_|Diagnostic::new(loc.span,"type analysis worklist capacity exceeded"))?;
+                queued[next]=true;pending.push(next);
+            }
         }
     }
     Ok((max_stack,slot_types))
+}
+
+#[cfg(test)]
+mod admission_tests{
+    use super::*;
+    use crate::{Located,Span};
+    #[test]fn block_state_indices_are_admitted_before_allocation(){
+        let span=Span{start:0,end:0};
+        let count=257;
+        let body=Body{name:"entry".into(),params:vec![],result:None,slots:0,
+            code:vec![Located{instruction:Instruction::Halt,span};count]};
+        let limits=VerifyLimits::default();
+        // One PC index and block record per instruction. Unreachable
+        // blocks still require a state slot and a queued bit each.
+        let mut short=4*count-1;
+        let e=verify(&body,core::slice::from_ref(&body),limits,&mut short).unwrap_err();
+        assert!(e.message.contains("type analysis work"));
+        assert_eq!(short,2*count-1);
+        let mut exact=4*count+2;
+        assert_eq!(verify(&body,core::slice::from_ref(&body),limits,&mut exact),Ok((0,vec![])));
+        assert_eq!(exact,0);
+    }
+    #[test]fn dense_analysis_storage_rejects_unrepresentable_capacity(){
+        let loc=Located{instruction:Instruction::Halt,span:Span{start:0,end:0}};
+        assert!(filled(usize::MAX,0u64,&loc).is_err());
+        assert_eq!(filled(3,0u64,&loc).unwrap(),vec![0;3]);
+    }
 }
