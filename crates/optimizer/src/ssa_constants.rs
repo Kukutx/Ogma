@@ -70,8 +70,8 @@ fn add_equation(eqs:&mut Vec<Equation>,equation:Equation,work:&mut usize)->Optio
 }
 fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->Option<Vec<(usize,Constant)>>{
     let body=&program.bodies()[id];
-    let ssa=stack_ssa::build_with_budget(program,id,budget).ok()?;
     let mut work=budget;
+    let ssa=stack_ssa::build_with_remaining(program,id,&mut work).ok()?;
     let offset=ssa.locals.versions.len();
     let count=offset.checked_add(ssa.values.len()).filter(|n|*n<=MAX_NODES)?;
     charge(&mut work,count)?;
@@ -266,7 +266,7 @@ fn transform_mode(program:&Program,limits:VerifyLimits,mut remaining:usize,condi
                 changes.push(Vec::new());continue;
             }
             // Reserve a deterministic bounded allowance per body. The SSA
-            // construction and solver each consume at most this allowance.
+            // construction and solver share this allowance.
             // No module-wide unbounded retry on complex CFGs.
             let allowance=remaining.min(body.code.len().saturating_add(body.slots).saturating_mul(64).saturating_add(1024));
             remaining-=allowance;
@@ -353,6 +353,17 @@ mod tests{
         let p=program(vec![Push(Value::Int(0)),Store(0),Load(0),Push(Value::Int(1)),Binary(Op::Add),Store(0),
             Push(Value::Bool(false)),JumpFalse(9),Jump(2),Load(0),Print,Halt],1);
         assert_eq!(replacements_mode(&p,0,100000,true),Some(vec![(2,Constant::Int(0)),(9,Constant::Int(1))]));
+    }
+    #[test]fn sparse_solver_cannot_reset_the_ssa_construction_budget(){
+        use Instruction::*;
+        let p=program(vec![Push(Value::Int(42)),Store(0),Load(0),Print,Halt],1);
+        let mut work=10000;
+        stack_ssa::build_with_remaining(&p,0,&mut work).unwrap();
+        let construction=10000-work;
+        assert!(replacements_mode(&p,0,construction,false).is_none());
+        assert!(replacements_mode(&p,0,construction,true).is_none());
+        assert_eq!(replacements_mode(&p,0,10000,false),Some(vec![(2,Constant::Int(42))]));
+        assert_eq!(replacements_mode(&p,0,10000,true),Some(vec![(2,Constant::Int(42))]));
     }
     #[test]fn unoptimizable_entry_does_not_starve_later_function(){
         use Instruction::*;

@@ -56,30 +56,39 @@ fn retain_operands(count:&mut usize,n:usize,work:&mut usize)->Result<(),Diagnost
 pub fn build(program:&Program,body_id:usize)->Result<StackSsa,Diagnostic>{
     build_with_budget(program,body_id,MAX_WORK)
 }
-/// Stack and local analyses each have their own bounded work allowance.
-pub fn build_with_budget(program:&Program,body_id:usize,budget:usize)->Result<StackSsa,Diagnostic>{
+/// Stack and local analyses consume a single bounded work allowance.
+pub fn build_with_budget(program:&Program,body_id:usize,mut budget:usize)->Result<StackSsa,Diagnostic>{
+    build_with_remaining(program,body_id,&mut budget)
+}
+pub(crate) fn build_with_remaining(program:&Program,body_id:usize,remaining:&mut usize)->Result<StackSsa,Diagnostic>{
+    let allowance=(*remaining).min(MAX_WORK);
+    let mut work=allowance;
+    let result=build_impl(program,body_id,&mut work);
+    *remaining-=allowance-work;
+    result
+}
+fn build_impl(program:&Program,body_id:usize,work:&mut usize)->Result<StackSsa,Diagnostic>{
     let body=program.bodies().get(body_id).ok_or_else(||error("invalid stack SSA body"))?;
     if body.code.len()>MAX_VALUES||body.slots>MAX_VALUES{return Err(error("stack SSA body limit exceeded"));}
-    let mut work=budget.min(MAX_WORK);
-    charge(&mut work,body.code.len())?;
-    let (locals,graph)=local_ssa::build_with_graph(program,body_id,budget)?;
-    let n=graph.blocks().len();charge(&mut work,n)?;
+    charge(work,body.code.len())?;
+    let (locals,graph)=local_ssa::build_with_graph(program,body_id,work)?;
+    let n=graph.blocks().len();charge(work,n)?;
     let mut local_at=vec![None;body.code.len()];
-    for access in &locals.accesses{charge(&mut work,1)?;local_at[access.pc]=Some(*access);}
+    for access in &locals.accesses{charge(work,1)?;local_at[access.pc]=Some(*access);}
     let mut values=Vec::<Value>::new();
     let mut arguments=vec![None::<Vec<ValueId>>;n];arguments[0]=Some(Vec::new());
     let mut blocks=vec![None::<Block>;n];
     let mut pending=vec![0usize];
     let mut retained=0usize;
     while let Some(id)=pending.pop(){
-        charge(&mut work,1)?;
+        charge(work,1)?;
         let args=arguments[id].as_ref().ok_or_else(||error("missing stack SSA arguments"))?;
-        charge(&mut work,args.len())?;
+        charge(work,args.len())?;
         let mut stack=args.clone();
         let block=&graph.blocks()[id];
         let mut operations=Vec::with_capacity(block.end-block.start);
         for pc in block.start..block.end{
-            charge(&mut work,1)?;
+            charge(work,1)?;
             let instruction=&body.code[pc].instruction;
             let local=local_at[pc];
             use Instruction::*;
@@ -93,7 +102,7 @@ pub fn build_with_budget(program:&Program,body_id:usize,budget:usize)->Result<St
                 Trap=>return Err(error("reachable trap in verified stack SSA")),
             };
             let start=stack.len().checked_sub(count).ok_or_else(||error("invalid stack SSA operand count"))?;
-            retain_operands(&mut retained,count,&mut work)?;
+            retain_operands(&mut retained,count,work)?;
             let operands=stack.split_off(start);
             let ty=|i:usize|values[operands[i]].ty;
             let local_ty=|kind:AccessKind|->Result<Type,Diagnostic>{
@@ -129,9 +138,9 @@ pub fn build_with_budget(program:&Program,body_id:usize,budget:usize)->Result<St
         for (edge,pc) in block.successors.iter().copied().enumerate(){
             let Some(pc)=pc else{continue;};
             if edge!=0&&block.successors[0]==Some(pc){continue;}
-            charge(&mut work,1)?;
+            charge(work,1)?;
             let target=graph.block_at(pc).ok_or_else(||error("invalid stack SSA successor"))?;
-            retain_operands(&mut retained,stack.len(),&mut work)?;
+            retain_operands(&mut retained,stack.len(),work)?;
             if let Some(args)=&arguments[target]{
                 if args.len()!=stack.len()||args.iter().zip(&stack).any(|(a,b)|values[*a].ty!=values[*b].ty){
                     return Err(error("inconsistent stack SSA edge types"));

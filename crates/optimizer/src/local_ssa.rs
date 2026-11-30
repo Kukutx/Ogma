@@ -50,36 +50,41 @@ fn incoming(phi:&mut Phi,predecessor:Option<usize>,current:&[Option<ValueId>],co
 pub fn build(program:&Program,body_id:usize)->Result<LocalSsa,Diagnostic>{
     build_with_budget(program,body_id,MAX_WORK)
 }
-/// The budget caps local analysis and renaming; dominance and frontier
-/// computation each have their own ceiling no larger than this budget.
-pub fn build_with_budget(program:&Program,body_id:usize,budget:usize)->Result<LocalSsa,Diagnostic>{
-    build_with_graph(program,body_id,budget).map(|(ssa,_)|ssa)
+/// The budget covers liveness, dominance, frontiers, types and renaming.
+pub fn build_with_budget(program:&Program,body_id:usize,mut budget:usize)->Result<LocalSsa,Diagnostic>{
+    build_with_graph(program,body_id,&mut budget).map(|(ssa,_)|ssa)
 }
 /// The combined stack/local builder consumes the same block numbering and
 /// graph, rather than constructing a second graph from identical bytecode.
-pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Result<(LocalSsa,Graph),Diagnostic>{
+pub(crate) fn build_with_graph(program:&Program,body_id:usize,remaining:&mut usize)->Result<(LocalSsa,Graph),Diagnostic>{
+    let allowance=(*remaining).min(MAX_WORK);
+    let mut work=allowance;
+    let result=build_impl(program,body_id,&mut work);
+    *remaining-=allowance-work;
+    result
+}
+fn build_impl(program:&Program,body_id:usize,work:&mut usize)->Result<(LocalSsa,Graph),Diagnostic>{
     let body=program.bodies().get(body_id).ok_or_else(||error("invalid local SSA body"))?;
     if body.slots>MAX_ITEMS||body.code.len()>MAX_ITEMS{return Err(error("local SSA body limit exceeded"));}
-    let mut work=budget.min(MAX_WORK);
-    charge(&mut work,body.slots.checked_add(body.code.len()).ok_or_else(||error("local SSA size overflow"))?)?;
+    charge(work,body.slots.checked_add(body.code.len()).ok_or_else(||error("local SSA size overflow"))?)?;
     // A verified body with no local slots has no local definitions, uses
     // or phi nodes. Do not spend liveness/dominance budgets on empty facts.
     if body.slots==0{
         let graph=Graph::build(&body.code)?;
         return Ok((LocalSsa{versions:Vec::new(),phis:Vec::new(),accesses:Vec::new()},graph));
     }
-    let (graph,live)=crate::liveness::analyze_reachable(body,&mut work).ok_or_else(||error("local SSA liveness limit exceeded"))?;
-    let (dom,frontiers)=graph.dominance_and_frontiers(budget)?;
+    let (graph,live)=crate::liveness::analyze_reachable(body,work).ok_or_else(||error("local SSA liveness limit exceeded"))?;
+    let (dom,frontiers)=graph.dominance_and_frontiers_with_remaining(work)?;
     let blocks=graph.blocks();let n=blocks.len();
-    charge(&mut work,n)?;
-    let types=program.local_types_with_budget(body_id,&mut work)?;
+    charge(work,n)?;
+    let types=program.local_types_with_budget(body_id,work)?;
     let mut defs=vec![Vec::<usize>::new();body.slots];
     for entries in defs.iter_mut().take(body.params.len()){entries.push(0);}
     // Ascending block order deduplicates definitions within the same block.
     for (id,block) in blocks.iter().enumerate(){
-        charge(&mut work,1)?;
+        charge(work,1)?;
         if frontiers.frontier(id).is_none(){continue;}
-        charge(&mut work,block.end-block.start)?;
+        charge(work,block.end-block.start)?;
         for loc in &body.code[block.start..block.end]{
             if let Instruction::Store(slot)=loc.instruction{
                 if defs[slot].last()!=Some(&id){defs[slot].push(id);}
@@ -97,16 +102,16 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Res
     let mut scheduled=vec![0usize;n];let mut placed=vec![0usize;n];
     let mut pending=Vec::new();
     for (slot,definitions) in defs.iter().enumerate(){
-        charge(&mut work,1)?;
+        charge(work,1)?;
         let epoch=slot+1;
         for &id in definitions{
-            charge(&mut work,1)?;
+            charge(work,1)?;
             scheduled[id]=epoch;pending.push(id);
         }
         while let Some(id)=pending.pop(){
-            charge(&mut work,1)?;
+            charge(work,1)?;
             for &target in frontiers.frontier(id).ok_or_else(||error("missing reachable frontier"))?{
-                charge(&mut work,1)?;
+                charge(work,1)?;
                 if placed[target]==epoch||live[target][slot/64]&(1u64<<(slot%64))==0{continue;}
                 placed[target]=epoch;
                 let value=define(&mut versions,&types,slot,Origin::Phi{block:target})?;
@@ -117,10 +122,10 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Res
     }
     drop(defs);drop(scheduled);drop(placed);drop(live);
     let mut incoming_count=0;
-    for phi in &mut phis[0]{charge(&mut work,1)?;incoming(phi,None,&current,&mut incoming_count)?;}
+    for phi in &mut phis[0]{charge(work,1)?;incoming(phi,None,&current,&mut incoming_count)?;}
     let mut children=vec![Vec::<usize>::new();n];
     for &id in dom.reverse_postorder().iter().skip(1){
-        charge(&mut work,1)?;
+        charge(work,1)?;
         children[dom.immediate_dominator(id).ok_or_else(||error("missing local SSA dominator"))?].push(id);
     }
     // All phi versions are assigned before walking any edge. A predecessor
@@ -131,11 +136,11 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Res
     let mut undo=Vec::<(usize,Option<ValueId>)>::new();
     let mut accesses=vec![None;body.code.len()];
     while let Some(visit)=visits.pop(){
-        charge(&mut work,1)?;
+        charge(work,1)?;
         match visit{
             Visit::Leave(checkpoint)=>{
                 while undo.len()>checkpoint{
-                    charge(&mut work,1)?;
+                    charge(work,1)?;
                     let (slot,old)=undo.pop().ok_or_else(||error("invalid local SSA undo"))?;
                     current[slot]=old;
                 }
@@ -143,12 +148,12 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Res
             Visit::Enter(id)=>{
                 let checkpoint=undo.len();
                 for phi in &phis[id]{
-                    charge(&mut work,1)?;
+                    charge(work,1)?;
                     undo.push((phi.slot,current[phi.slot].replace(phi.value)));
                 }
                 let block=&blocks[id];
                 for pc in block.start..block.end{
-                    charge(&mut work,1)?;
+                    charge(work,1)?;
                     let access=match body.code[pc].instruction{
                         Instruction::Load(slot)=>Some(Access{pc,kind:AccessKind::Load,
                             value:current[slot].ok_or_else(||error("missing dominating local definition"))?}),
@@ -166,7 +171,7 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Res
                         if edge!=0&&block.successors[0]==Some(pc){continue;}
                         let next=graph.block_at(pc).ok_or_else(||error("invalid local SSA successor"))?;
                         for phi in &mut phis[next]{
-                            charge(&mut work,1)?;incoming(phi,Some(id),&current,&mut incoming_count)?;
+                            charge(work,1)?;incoming(phi,Some(id),&current,&mut incoming_count)?;
                         }
                     }
                 }
@@ -180,7 +185,7 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Res
         let len=phi.incoming.len();
         if len==0{return Err(error("local SSA phi has no incoming values"));}
         let log=usize::BITS as usize-len.leading_zeros() as usize;
-        charge(&mut work,len.checked_mul(log+1).ok_or_else(||error("local SSA work overflow"))?)?;
+        charge(work,len.checked_mul(log+1).ok_or_else(||error("local SSA work overflow"))?)?;
         phi.incoming.sort_unstable_by_key(|i|i.predecessor);
         result.push(phi);
     }
@@ -194,7 +199,9 @@ mod tests{
     #[test]fn slotless_bodies_do_not_spend_dominance_or_liveness_budget(){
         use Instruction::*;
         let p=Program::new(code(vec![Jump(1),Jump(2),Halt]),0,VerifyLimits::default()).unwrap();
-        let (ssa,graph)=build_with_graph(&p,0,3).unwrap();
+        let mut work=3;
+        let (ssa,graph)=build_with_graph(&p,0,&mut work).unwrap();
+        assert_eq!(work,0);
         assert!(ssa.versions.is_empty()&&ssa.phis.is_empty()&&ssa.accesses.is_empty());
         assert_eq!(graph.blocks().len(),3);
         assert!(build_with_budget(&p,0,2).is_err());

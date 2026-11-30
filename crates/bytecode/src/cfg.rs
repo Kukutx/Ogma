@@ -83,17 +83,30 @@ impl Graph{
     pub fn dominance(&self)->Result<Dominance,Diagnostic>{
         self.dominance_with_budget(MAX_DOMINANCE_WORK)
     }
-    pub fn dominance_with_budget(&self,budget:usize)->Result<Dominance,Diagnostic>{
+    pub fn dominance_with_budget(&self,mut budget:usize)->Result<Dominance,Diagnostic>{
+        self.dominance_with_remaining(&mut budget)
+    }
+    /// Charge actual analysis work to the caller's remaining allowance.
+    pub fn dominance_with_remaining(&self,remaining:&mut usize)->Result<Dominance,Diagnostic>{
+        let allowance=(*remaining).min(MAX_DOMINANCE_WORK);
+        let mut work=allowance;
+        let result=self.dominance_impl(&mut work);
+        *remaining-=allowance-work;
+        result
+    }
+    fn dominance_impl(&self,work:&mut usize)->Result<Dominance,Diagnostic>{
         let n=self.blocks.len();
         if n>MAX_DOMINANCE_BLOCKS{return Err(dominance_error("dominance block limit exceeded"));}
-        let mut work=budget.min(MAX_DOMINANCE_WORK);
+        // Account for block-indexed arrays, including unreachable blocks,
+        // before allocating them.
+        *work=work.checked_sub(n).ok_or_else(||dominance_error("dominance work limit exceeded"))?;
         let mut seen=vec![false;n];
         let mut rpo=Vec::new();
         let mut pending=vec![(0usize,0usize)];
         seen[0]=true;
         let mut predecessors=vec![Vec::<usize>::new();n];
         while let Some((id,edge))=pending.pop(){
-            charge(&mut work)?;
+            charge(work)?;
             if edge==2{rpo.push(id);continue;}
             pending.push((id,edge+1));
             if let Some(pc)=self.blocks[id].successors[edge]{
@@ -110,17 +123,17 @@ impl Graph{
         loop{
             let mut changed=false;
             for &id in rpo.iter().skip(1){
-                charge(&mut work)?;
+                charge(work)?;
                 let mut candidate:Option<usize>=None;
                 for &pred in &predecessors[id]{
-                    charge(&mut work)?;
+                    charge(work)?;
                     if parent[pred].is_none(){continue;}
                     candidate=Some(match candidate{
                         None=>pred,
                         Some(mut a)=>{
                             let mut b=pred;
                             while a!=b{
-                                charge(&mut work)?;
+                                charge(work)?;
                                 if rank[a]>rank[b]{a=parent[a].ok_or_else(||dominance_error("invalid dominance ancestor"))?;}
                                 else{b=parent[b].ok_or_else(||dominance_error("invalid dominance ancestor"))?;}
                             }
@@ -144,7 +157,7 @@ impl Graph{
         let mut stack=vec![(0usize,false)];
         let mut tick=0usize;
         while let Some((id,leaving))=stack.pop(){
-            charge(&mut work)?;
+            charge(work)?;
             if leaving{
                 let (start,_)=intervals[id].ok_or_else(||dominance_error("missing dominance interval"))?;
                 intervals[id]=Some((start,tick));tick+=1;
@@ -200,8 +213,8 @@ impl Frontiers{
     }
 }
 impl Graph{
-    /// Compute frontiers from this graph's own dominator tree. Separate
-    /// dominance and frontier work budgets keep both phases bounded.
+    /// Compute frontiers from this graph's own dominator tree. Both
+    /// phases consume one shared allowance.
     pub fn dominance_frontiers(&self)->Result<Frontiers,Diagnostic>{
         self.dominance_frontiers_with_budget(MAX_DOMINANCE_WORK)
     }
@@ -209,16 +222,30 @@ impl Graph{
         self.dominance_and_frontiers(budget).map(|(_,f)|f)
     }
     /// Return both analyses without repeating the dominator fixed point.
-    pub fn dominance_and_frontiers(&self,budget:usize)->Result<(Dominance,Frontiers),Diagnostic>{
-        let d=self.dominance_with_budget(budget)?;
-        let mut work=budget.min(MAX_DOMINANCE_WORK);
+    pub fn dominance_and_frontiers(&self,mut budget:usize)->Result<(Dominance,Frontiers),Diagnostic>{
+        self.dominance_and_frontiers_with_remaining(&mut budget)
+    }
+    /// Return dominance and frontiers using one shared remaining allowance.
+    /// No phase can reset the work already consumed by another.
+    pub fn dominance_and_frontiers_with_remaining(&self,remaining:&mut usize)->Result<(Dominance,Frontiers),Diagnostic>{
+        let allowance=(*remaining).min(MAX_DOMINANCE_WORK);
+        let mut work=allowance;
+        let result=(||{
+            let d=self.dominance_impl(&mut work)?;
+            self.frontiers_impl(d,&mut work)
+        })();
+        *remaining-=allowance-work;
+        result
+    }
+    fn frontiers_impl(&self,d:Dominance,work:&mut usize)->Result<(Dominance,Frontiers),Diagnostic>{
         let n=self.blocks.len();
+        *work=work.checked_sub(n).ok_or_else(||dominance_error("frontier work limit exceeded"))?;
         let mut incoming=vec![Vec::<usize>::new();n];
         let mut reachable=vec![false;n];
         for &id in d.reverse_postorder(){
             reachable[id]=true;
             for (edge,pc) in self.blocks[id].successors.iter().copied().enumerate(){
-                charge(&mut work)?;
+                charge(work)?;
                 if let Some(pc)=pc{
                     let target=self.block_at(pc).ok_or_else(||dominance_error("invalid frontier successor"))?;
                     if edge==0||self.blocks[id].successors[0]!=Some(pc){incoming[target].push(id);}
@@ -231,12 +258,12 @@ impl Graph{
         // Walk from each reachable predecessor towards idom(target). Entry
         // has no idom; a back edge to entry must also produce its frontier.
         for (target,preds) in incoming.iter().enumerate(){
-            charge(&mut work)?;
+            charge(work)?;
             let stop=d.immediate_dominator(target);
             for &pred in preds{
                 let mut runner=Some(pred);
                 while runner!=stop{
-                    charge(&mut work)?;
+                    charge(work)?;
                     let id=runner.ok_or_else(||dominance_error("invalid frontier ancestor"))?;
                     // If the target was already added on a previous walk,
                     // that walk covered all remaining ancestors as well.
@@ -344,5 +371,25 @@ mod dominance_tests{
         assert_eq!(d.reverse_postorder().len(),50_000);
         assert_eq!(d.immediate_dominator(49_999),Some(49_998));
         assert!(d.dominates(0,49_999));assert!(!d.dominates(49_999,0));
+    }
+}
+
+#[cfg(test)]
+mod shared_budget_tests{
+    use super::*;
+    #[test]fn combined_analysis_charges_one_allowance(){
+        let graph=Graph::build(&[Located{instruction:Instruction::Halt,span:Span{start:0,end:0}}]).unwrap();
+        let mut work=1000;
+        graph.dominance_and_frontiers_with_remaining(&mut work).unwrap();
+        let spent=1000-work;
+        let mut exact=spent;
+        graph.dominance_and_frontiers_with_remaining(&mut exact).unwrap();
+        assert_eq!(exact,0);
+        let mut short=spent-1;
+        assert!(graph.dominance_and_frontiers_with_remaining(&mut short).is_err());
+        assert!(short<spent-1);
+        let mut dominance=1000;
+        graph.dominance_with_remaining(&mut dominance).unwrap();
+        assert!(1000-dominance<spent);
     }
 }
