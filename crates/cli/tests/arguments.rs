@@ -29,3 +29,27 @@ fn closed_stdout_is_reported_without_panicking(){
     assert!(!err.is_empty());
     assert!(!err.contains("panicked"),"{err}");
 }
+
+#[test]
+fn invalid_invocations_fail_before_opening_input(){
+    use std::process::Command;
+    let missing=std::env::temp_dir().join(format!("ogma-missing-input-{}",std::process::id()));
+    assert!(!missing.exists());
+    for (command,arg,expected) in [
+        ("check",Some("extra"),"unexpected argument"),
+        ("emit",Some("extra"),"unexpected argument"),
+        ("build",None,"missing output module path"),
+        ("build-opt",Some("."),"invalid output filename"),
+        ("run",Some("not-a-number"),"invalid digit"),
+        ("exec",Some("not-a-number"),"invalid digit"),
+        ("exec-isolated",Some("0"),"worker timeout"),
+        ("exec-limited",Some("60001"),"worker timeout"),
+    ]{
+        let mut cmd=Command::new(env!("CARGO_BIN_EXE_ogma"));
+        cmd.arg(command).arg(&missing);if let Some(arg)=arg{cmd.arg(arg);}
+        let out=cmd.output().unwrap();
+        assert_eq!(out.status.code(),Some(1));assert!(out.stdout.is_empty());
+        let err=String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(expected),"{command}: {err}");
+    }
+}
