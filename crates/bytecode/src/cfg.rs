@@ -191,20 +191,33 @@ impl Frontiers{
     pub fn iterated(&self,definitions:&[usize])->Result<Vec<usize>,Diagnostic>{
         self.iterated_with_budget(definitions,MAX_DOMINANCE_WORK)
     }
-    pub fn iterated_with_budget(&self,definitions:&[usize],budget:usize)->Result<Vec<usize>,Diagnostic>{
-        let mut work=budget.min(MAX_DOMINANCE_WORK);
+    pub fn iterated_with_budget(&self,definitions:&[usize],mut budget:usize)->Result<Vec<usize>,Diagnostic>{
+        self.iterated_with_remaining(definitions,&mut budget)
+    }
+    /// Consume the caller's shared allowance, including dense block-index
+    /// initialization and result enumeration. Empty seeds need no work.
+    pub fn iterated_with_remaining(&self,definitions:&[usize],remaining:&mut usize)->Result<Vec<usize>,Diagnostic>{
+        if definitions.is_empty(){return Ok(Vec::new());}
+        let allowance=(*remaining).min(MAX_DOMINANCE_WORK);
+        let mut work=allowance;
+        let result=self.iterated_impl(definitions,&mut work);
+        *remaining-=allowance-work;
+        result
+    }
+    fn iterated_impl(&self,definitions:&[usize],work:&mut usize)->Result<Vec<usize>,Diagnostic>{
+        *work=work.checked_sub(self.entries.len()).ok_or_else(||dominance_error("iterated frontier work limit exceeded"))?;
         let mut scheduled=vec![false;self.entries.len()];
         let mut placed=vec![false;self.entries.len()];
         let mut pending=Vec::new();
         for &id in definitions{
-            charge(&mut work)?;
+            charge(work)?;
             if self.frontier(id).is_none(){return Err(dominance_error("invalid frontier definition block"));}
             if !scheduled[id]{scheduled[id]=true;pending.push(id);}
         }
         while let Some(id)=pending.pop(){
-            charge(&mut work)?;
+            charge(work)?;
             for &target in &self.entries[id]{
-                charge(&mut work)?;
+                charge(work)?;
                 placed[target]=true;
                 if !scheduled[target]{scheduled[target]=true;pending.push(target);}
             }
@@ -377,6 +390,28 @@ mod dominance_tests{
 #[cfg(test)]
 mod shared_budget_tests{
     use super::*;
+    #[test]fn iterated_frontier_charges_dense_state_and_consumes_shared_work(){
+        let span=Span{start:0,end:0};
+        let code:Vec<_>=(1..4096).map(Instruction::Jump).chain(core::iter::once(Instruction::Halt))
+            .map(|instruction|Located{instruction,span}).collect();
+        let graph=Graph::build(&code).unwrap();
+        let f=graph.dominance_frontiers().unwrap();
+        let mut none=0;
+        assert_eq!(f.iterated_with_remaining(&[],&mut none).unwrap(),Vec::<usize>::new());
+        let mut short=4095;
+        assert!(f.iterated_with_remaining(&[0],&mut short).is_err());
+        assert_eq!(short,4095); // no allocation or traversal admitted
+        let mut exact=4098; // indexed state + one seed + one worklist removal
+        assert!(f.iterated_with_remaining(&[0],&mut exact).unwrap().is_empty());
+        assert_eq!(exact,0);
+        let mut one_short=4097;
+        assert!(f.iterated_with_remaining(&[0],&mut one_short).is_err());
+        assert_eq!(one_short,0);
+        let mut shared=8196;
+        for id in [0,4095]{assert!(f.iterated_with_remaining(&[id],&mut shared).unwrap().is_empty());}
+        assert_eq!(shared,0);
+        assert!(f.iterated_with_remaining(&[0],&mut shared).is_err());
+    }
     #[test]fn combined_analysis_charges_one_allowance(){
         let graph=Graph::build(&[Located{instruction:Instruction::Halt,span:Span{start:0,end:0}}]).unwrap();
         let mut work=1000;
