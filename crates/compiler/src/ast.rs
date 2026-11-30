@@ -21,8 +21,32 @@ fn literal(v:&Value,s:Span)->Result<(),Diagnostic>{
 // (for example unused extern declarations). This is a logical input cap,
 // not a promise about memory already allocated by the caller.
 const MAX_TEXT_BYTES:usize=16*1024*1024;
-struct Budget{nodes:usize,text:usize}
-impl Budget{
+/// Shared admission allowance for a group of ASTs. Charge prospective
+/// namespace expansion before a linker retains or rewrites a source unit.
+#[derive(Clone,Copy,Debug)]
+pub struct AstBudget{nodes:usize,text:usize}
+impl Default for AstBudget{
+    fn default()->Self{Self{nodes:MAX_NODES,text:MAX_TEXT_BYTES}}
+}
+impl AstBudget{
+    /// Validate one unit and charge its logical nodes and text. A nonempty
+    /// namespace reserves the bytes added to declarations and local calls
+    /// by source-module qualification. Failure leaves the allowance intact.
+    pub fn admit(&mut self,stmts:&[Stmt],namespace:&str)->Result<(),Diagnostic>{
+        let mut next=*self;
+        let prefix=if namespace.is_empty(){0}else{
+            namespace.len().checked_add(1).ok_or_else(||error(Span{start:0,end:0},"AST identifier size limit exceeded"))?
+        };
+        validate_inner(stmts,&mut next,prefix)?;
+        *self=next;Ok(())
+    }
+    fn qualified_name(&mut self,name:&str,prefix:usize,s:Span)->Result<(),Diagnostic>{
+        if name.len().checked_add(prefix).is_none_or(|n|n>ogma_syntax::MAX_SOURCE_BYTES){
+            return Err(error(s,"AST identifier size limit exceeded"));
+        }
+        self.name(name,true,s)?;
+        self.text(prefix,s)
+    }
     fn nodes(&mut self,n:usize,s:Span)->Result<(),Diagnostic>{
         self.nodes=self.nodes.checked_sub(n).ok_or_else(||error(s,"AST node limit exceeded"))?;
         Ok(())
@@ -53,18 +77,22 @@ impl Budget{
     }
 }
 enum Node<'a>{Statement(&'a Stmt,usize),Expression(&'a Expr,usize)}
-fn push<'a>(pending:&mut Vec<Node<'a>>,budget:&mut Budget,node:Node<'a>)->Result<(),Diagnostic>{
+fn push<'a>(pending:&mut Vec<Node<'a>>,budget:&mut AstBudget,node:Node<'a>)->Result<(),Diagnostic>{
     let (s,depth)=match &node{Node::Statement(s,d)=>(s.span,*d),Node::Expression(e,d)=>(e.span,*d)};
     if depth>MAX_DEPTH{return Err(error(s,"AST depth limit exceeded"));}
     budget.nodes(1,s)?;
     pending.push(node);Ok(())
 }
 pub(crate) fn validate(stmts:&[Stmt])->Result<(),Diagnostic>{
-    validate_with_budget(stmts,Budget{nodes:MAX_NODES,text:MAX_TEXT_BYTES})
+    AstBudget::default().admit(stmts,"")
 }
-fn validate_with_budget(stmts:&[Stmt],mut budget:Budget)->Result<(),Diagnostic>{
+#[cfg(test)]
+fn validate_with_budget(stmts:&[Stmt],mut budget:AstBudget)->Result<(),Diagnostic>{
+    validate_inner(stmts,&mut budget,0)
+}
+fn validate_inner(stmts:&[Stmt],budget:&mut AstBudget,prefix:usize)->Result<(),Diagnostic>{
     let mut pending=Vec::new();
-    for s in stmts.iter().rev(){push(&mut pending,&mut budget,Node::Statement(s,1))?;}
+    for s in stmts.iter().rev(){push(&mut pending,budget,Node::Statement(s,1))?;}
     while let Some(node)=pending.pop(){
         match node{
             Node::Statement(s,d)=>{
@@ -73,39 +101,39 @@ fn validate_with_budget(stmts:&[Stmt],mut budget:Budget)->Result<(),Diagnostic>{
                 // validated. Namespaces may qualify function/call names,
                 // never local bindings or parameters.
                 match &s.kind{
-                    StmtKind::Block(items)=>{for child in items.iter().rev(){push(&mut pending,&mut budget,Node::Statement(child,d+1))?;}}
+                    StmtKind::Block(items)=>{for child in items.iter().rev(){push(&mut pending,budget,Node::Statement(child,d+1))?;}}
                     StmtKind::Function(name,params,_,body)=>{
-                        budget.name(name,true,s.span)?;budget.params(params,s.span)?;
-                        push(&mut pending,&mut budget,Node::Statement(body,d+1))?;
+                        budget.qualified_name(name,prefix,s.span)?;budget.params(params,s.span)?;
+                        push(&mut pending,budget,Node::Statement(body,d+1))?;
                     }
                     StmtKind::External(name,params,_)=>{
-                        budget.name(name,true,s.span)?;budget.params(params,s.span)?;
+                        budget.qualified_name(name,prefix,s.span)?;budget.params(params,s.span)?;
                     }
                     StmtKind::If(cond,yes,no)=>{
-                        if let Some(no)=no{push(&mut pending,&mut budget,Node::Statement(no,d+1))?;}
-                        push(&mut pending,&mut budget,Node::Statement(yes,d+1))?;
-                        push(&mut pending,&mut budget,Node::Expression(cond,1))?;
+                        if let Some(no)=no{push(&mut pending,budget,Node::Statement(no,d+1))?;}
+                        push(&mut pending,budget,Node::Statement(yes,d+1))?;
+                        push(&mut pending,budget,Node::Expression(cond,1))?;
                     }
                     StmtKind::While(cond,body)=>{
-                        push(&mut pending,&mut budget,Node::Statement(body,d+1))?;
-                        push(&mut pending,&mut budget,Node::Expression(cond,1))?;
+                        push(&mut pending,budget,Node::Statement(body,d+1))?;
+                        push(&mut pending,budget,Node::Expression(cond,1))?;
                     }
                     StmtKind::For(name,low,high,body)=>{
                         budget.name(name,false,s.span)?;
-                        push(&mut pending,&mut budget,Node::Statement(body,d+1))?;
-                        push(&mut pending,&mut budget,Node::Expression(high,1))?;
-                        push(&mut pending,&mut budget,Node::Expression(low,1))?;
+                        push(&mut pending,budget,Node::Statement(body,d+1))?;
+                        push(&mut pending,budget,Node::Expression(high,1))?;
+                        push(&mut pending,budget,Node::Expression(low,1))?;
                     }
-                    StmtKind::Loop(body)=>push(&mut pending,&mut budget,Node::Statement(body,d+1))?,
+                    StmtKind::Loop(body)=>push(&mut pending,budget,Node::Statement(body,d+1))?,
                     StmtKind::Declare(_,_,name,init)=>{
                         budget.name(name,false,s.span)?;
-                        if let Some(e)=init{push(&mut pending,&mut budget,Node::Expression(e,1))?;}
+                        if let Some(e)=init{push(&mut pending,budget,Node::Expression(e,1))?;}
                     }
                     StmtKind::Assign(name,e)=>{
                         budget.name(name,false,s.span)?;
-                        push(&mut pending,&mut budget,Node::Expression(e,1))?;
+                        push(&mut pending,budget,Node::Expression(e,1))?;
                     }
-                    StmtKind::Print(e)|StmtKind::Expr(e)|StmtKind::Return(e)=>push(&mut pending,&mut budget,Node::Expression(e,1))?,
+                    StmtKind::Print(e)|StmtKind::Expr(e)|StmtKind::Return(e)=>push(&mut pending,budget,Node::Expression(e,1))?,
                     StmtKind::Import(name)=>budget.name(name,false,s.span)?,
                     StmtKind::Break|StmtKind::Continue=>{}
                 }
@@ -116,30 +144,30 @@ fn validate_with_budget(stmts:&[Stmt],mut budget:Budget)->Result<(),Diagnostic>{
                     ExprKind::Literal(v)=>budget.value(v,e.span)?,
                     ExprKind::Name(name)=>budget.name(name,false,e.span)?,
                     ExprKind::Call(name,args)=>{
-                        budget.name(name,true,e.span)?;
+                        budget.qualified_name(name,if name.contains('.') {0}else{prefix},e.span)?;
                         if args.len()>128{return Err(error(e.span,"argument limit exceeded"));}
-                        for a in args.iter().rev(){push(&mut pending,&mut budget,Node::Expression(a,d+1))?;}
+                        for a in args.iter().rev(){push(&mut pending,budget,Node::Expression(a,d+1))?;}
                     }
                     ExprKind::Array(args)=>{
                         if args.len()>ogma_syntax::parser::MAX_ARRAY_ELEMENTS{return Err(error(e.span,"array length limit exceeded"));}
-                        for a in args.iter().rev(){push(&mut pending,&mut budget,Node::Expression(a,d+1))?;}
+                        for a in args.iter().rev(){push(&mut pending,budget,Node::Expression(a,d+1))?;}
                     }
-                    ExprKind::Unary(_,a)|ExprKind::Length(a)=>push(&mut pending,&mut budget,Node::Expression(a,d+1))?,
+                    ExprKind::Unary(_,a)|ExprKind::Length(a)=>push(&mut pending,budget,Node::Expression(a,d+1))?,
                     ExprKind::Binary(_,a,b)|ExprKind::Index(a,b)=>{
-                        push(&mut pending,&mut budget,Node::Expression(b,d+1))?;
-                        push(&mut pending,&mut budget,Node::Expression(a,d+1))?;
+                        push(&mut pending,budget,Node::Expression(b,d+1))?;
+                        push(&mut pending,budget,Node::Expression(a,d+1))?;
                     }
                     ExprKind::Conditional(c,a,b)=>{
-                        for child in [b,a,c]{push(&mut pending,&mut budget,Node::Expression(child,d+1))?;}
+                        for child in [b,a,c]{push(&mut pending,budget,Node::Expression(child,d+1))?;}
                     }
                     ExprKind::Match(subject,arms)=>{
                         if arms.len()>128{return Err(error(e.span,"match arm limit exceeded"));}
                         budget.nodes(arms.len(),e.span)?;
                         for (p,a) in arms.iter().rev(){
                             if let Pattern::Literal(v)=p{budget.value(v,a.span)?;}
-                            push(&mut pending,&mut budget,Node::Expression(a,d+1))?;
+                            push(&mut pending,budget,Node::Expression(a,d+1))?;
                         }
-                        push(&mut pending,&mut budget,Node::Expression(subject,d+1))?;
+                        push(&mut pending,budget,Node::Expression(subject,d+1))?;
                     }
                 }
             }
@@ -165,17 +193,28 @@ mod tests{
         for _ in 0..129{stmt=Stmt{kind:StmtKind::Loop(Box::new(stmt)),span:s};}
         assert!(crate::compile(&[stmt]).unwrap_err().message.contains("AST depth"));
     }
+    #[test]fn module_admission_shares_allowance_and_precharges_qualification(){
+        let s=Span{start:0,end:0};
+        let call=|name:&str|Stmt{kind:StmtKind::Expr(Expr::new(ExprKind::Call(name.into(),vec![]),s).unwrap()),span:s};
+        let mut budget=AstBudget{nodes:4,text:8};
+        budget.admit(&[call("f")],"mod").unwrap();
+        assert_eq!((budget.nodes,budget.text),(2,3));
+        assert!(budget.admit(&[call("f")],"mod").unwrap_err().message.contains("AST text"));
+        assert_eq!((budget.nodes,budget.text),(2,3));
+        budget.admit(&[call("a.f")],"mod").unwrap();
+        assert_eq!((budget.nodes,budget.text),(0,0));
+    }
     #[test]fn metadata_counts_even_when_it_generates_no_bytecode(){
         use ogma_syntax::parser::Type;
         let s=Span{start:0,end:0};
         let stmts=[Stmt{kind:StmtKind::External("host.f".into(),vec![("a".into(),Type::Int),("b".into(),Type::Int)],Type::Int),span:s}];
-        assert!(validate_with_budget(&stmts,Budget{nodes:3,text:8}).is_ok());
-        assert!(validate_with_budget(&stmts,Budget{nodes:2,text:8}).unwrap_err().message.contains("AST node"));
-        assert!(validate_with_budget(&stmts,Budget{nodes:3,text:7}).unwrap_err().message.contains("AST text"));
+        assert!(validate_with_budget(&stmts,AstBudget{nodes:3,text:8}).is_ok());
+        assert!(validate_with_budget(&stmts,AstBudget{nodes:2,text:8}).unwrap_err().message.contains("AST node"));
+        assert!(validate_with_budget(&stmts,AstBudget{nodes:3,text:7}).unwrap_err().message.contains("AST text"));
         let e=Expr::new(ExprKind::Literal(Value::String("abcd".into())),s).unwrap();
         let stmts=[Stmt{kind:StmtKind::Declare(false,None,"name".into(),Some(e)),span:s}];
-        assert!(validate_with_budget(&stmts,Budget{nodes:2,text:8}).is_ok());
-        assert!(validate_with_budget(&stmts,Budget{nodes:2,text:7}).unwrap_err().message.contains("AST text"));
+        assert!(validate_with_budget(&stmts,AstBudget{nodes:2,text:8}).is_ok());
+        assert!(validate_with_budget(&stmts,AstBudget{nodes:2,text:7}).unwrap_err().message.contains("AST text"));
         for name in ["","a.b","0name","bad/name","é"]{
             let stmt=Stmt{kind:StmtKind::Declare(false,Some(Type::Int),name.into(),None),span:s};
             assert!(crate::compile(&[stmt]).unwrap_err().message.contains("invalid AST identifier"));

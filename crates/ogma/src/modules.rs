@@ -18,13 +18,16 @@ fn valid_name(s:&str)->bool{
     let mut b=s.bytes();
     b.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&b.all(|c|c.is_ascii_alphanumeric()||c==b'_')&&s.len()<=128
 }
-fn parse_unit(name:&str,source:&str,library:bool,map:&mut SourceMap,origin:Span)->Result<Unit,Diagnostic>{
+fn parse_unit(name:&str,source:&str,library:bool,map:&mut SourceMap,origin:Span,budget:&mut compiler::AstBudget)->Result<Unit,Diagnostic>{
     if source.len()>MAX_SOURCE_BYTES{return Err(error(origin,name,"source size limit exceeded"));}
     let base=map.add(name,source)?;
     let shift=|span:Span|Span{start:base+span.start,end:base+span.end};
     let mut tokens=lexer::lex(source).map_err(|e|error(shift(e.span),name,e.message))?;
     for token in &mut tokens{token.span=shift(token.span);}
     let mut ast=parser::parse(tokens).map_err(|e|error(e.span,name,e.message))?;
+    // Admit the unit before retaining it, cloning its export names or
+    // visiting further imports. Include prospective namespace expansion.
+    budget.admit(&ast,if library{name}else{""})?;
     let mut imports=BTreeMap::new();let mut functions=BTreeSet::new();
     for s in &ast{
         match &s.kind{
@@ -41,7 +44,7 @@ fn parse_unit(name:&str,source:&str,library:bool,map:&mut SourceMap,origin:Span)
     ast.retain(|s|!matches!(s.kind,StmtKind::Import(_)));
     Ok(Unit{ast,imports,functions,height:1})
 }
-struct Loader<'a,R:?Sized>{resolver:&'a mut R,limits:Limits,units:BTreeMap<String,Unit>,active:BTreeSet<String>,bytes:usize,map:&'a mut SourceMap}
+struct Loader<'a,R:?Sized>{resolver:&'a mut R,limits:Limits,units:BTreeMap<String,Unit>,active:BTreeSet<String>,bytes:usize,map:&'a mut SourceMap,budget:compiler::AstBudget}
 impl<R:ModuleResolver+?Sized> Loader<'_,R>{
     fn visit(&mut self,name:&str,depth:usize,span:Span)->Result<usize,Diagnostic>{
         if self.active.contains(name){return Err(error(span,name,"cyclic import"));}
@@ -58,7 +61,7 @@ impl<R:ModuleResolver+?Sized> Loader<'_,R>{
         let source=self.resolver.load(name).map_err(|e|error(span,name,e))?;
         self.bytes=self.bytes.checked_add(source.len()).ok_or_else(||error(span,name,"source size overflow"))?;
         if self.bytes>self.limits.total_source_bytes{return Err(error(span,name,"aggregate source limit exceeded"));}
-        let mut unit=parse_unit(name,&source,true,self.map,span)?;
+        let mut unit=parse_unit(name,&source,true,self.map,span,&mut self.budget)?;
         self.active.insert(name.to_owned());
         for (dep,span) in &unit.imports{unit.height=unit.height.max(1+self.visit(dep,depth+1,*span)?);}
         self.active.remove(name);let height=unit.height;self.units.insert(name.to_owned(),unit);Ok(height)
@@ -85,8 +88,9 @@ pub fn compile_with_sources_and_limits<R:ModuleResolver+?Sized>(entry_name:&str,
 fn compile_inner<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&mut R,limits:Limits,bytecode_limits:bytecode::VerifyLimits,map:&mut SourceMap)->Result<bytecode::Program,Diagnostic>{
     let span=Span{start:0,end:0};
     if entry.len()>limits.total_source_bytes{return Err(error(span,entry_name,"aggregate source limit exceeded"));}
-    let mut root=parse_unit(entry_name,entry,false,map,span)?;
-    let mut loader=Loader{resolver,limits,units:BTreeMap::new(),active:BTreeSet::new(),bytes:entry.len(),map};
+    let mut budget=compiler::AstBudget::default();
+    let mut root=parse_unit(entry_name,entry,false,map,span,&mut budget)?;
+    let mut loader=Loader{resolver,limits,units:BTreeMap::new(),active:BTreeSet::new(),bytes:entry.len(),map,budget};
     for (dep,span) in &root.imports{loader.visit(dep,1,*span)?;}
     let exports:BTreeMap<String,BTreeSet<String>>=loader.units.iter().map(|(n,u)|(n.clone(),u.functions.clone())).collect();
     rewrite_unit("",&mut root,&exports)?;
@@ -222,5 +226,26 @@ mod tests{
             assert!(compile(s,&mut r,Limits::default()).is_err(),"{s}");
         }
         assert!(compile("import lib;",&mut r,Limits{modules:0,..Limits::default()}).is_err());
+    }
+}
+
+#[cfg(test)]
+mod admission_tests{
+    use super::*;
+    #[test]fn namespace_expansion_is_rejected_before_loading_more_modules(){
+        struct Resolver{calls:usize}
+        impl ModuleResolver for Resolver{
+            fn load(&mut self,name:&str)->Result<String,String>{
+                self.calls+=1;
+                if name.starts_with('a'){
+                    Ok(format!("fn f()->int=0; fn g()->int {{ {} return 0; }}","f();".repeat(140_000)))
+                }else{Err("unexpected later module".into())}
+            }
+        }
+        let entry=format!("import {}; import z;","a".repeat(128));
+        let mut resolver=Resolver{calls:0};
+        let e=compile(&entry,&mut resolver,Limits::default()).unwrap_err();
+        assert!(e.message.contains("AST text budget exceeded"),"{}",e.message);
+        assert_eq!(resolver.calls,1);
     }
 }

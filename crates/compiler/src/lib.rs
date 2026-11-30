@@ -30,6 +30,7 @@ impl Signature{
     }}
 }
 mod ast;
+pub use ast::AstBudget;
 pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
     compile_with_limits(stmts,VerifyLimits::default())
 }
