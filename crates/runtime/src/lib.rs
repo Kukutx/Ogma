@@ -38,3 +38,13 @@ pub fn execute_with_host<S:OutputSink+?Sized,H:host::Host+?Sized>(program:&Progr
         Progress::Paused=>Err(Diagnostic::new(Span{start:0,end:0},"instruction budget exhausted")),
     }
 }
+
+/// Direct invocation with a separate typed result and the caller's capabilities.
+/// Use Session::invoke for slicing, cancellation, metrics or tail-call options.
+pub fn invoke_with_host<S:OutputSink+?Sized,H:host::Host+?Sized>(program:&Program,body:usize,args:&[Value],limits:Limits,sink:&mut S,host:&mut H)->Result<Value,Diagnostic>{
+    let mut session=Session::invoke(program,body,args,limits,sink,host)?;
+    match session.run_slice(u64::MAX)?{
+        Progress::Halted=>session.result().cloned().ok_or_else(||Diagnostic::new(Span{start:0,end:0},"missing function result")),
+        Progress::Paused=>Err(Diagnostic::new(Span{start:0,end:0},"instruction budget exhausted")),
+    }
+}

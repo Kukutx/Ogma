@@ -558,3 +558,29 @@ fn nested_arrays_preserve_exact_types_and_bound_logical_expansion(){
     assert!(vm::execute_with_limits(&p,Limits{output_bytes:4,..Default::default()}).unwrap_err().message.contains("output byte"));
     assert!(vm::execute_with_limits(&p,Limits{output_bytes:5,..Default::default()}).is_ok());
 }
+
+#[test]
+fn direct_function_invocation_is_typed_bounded_and_skips_module_entry(){
+    use ogma::{bytecode::{codec,VerifyLimits,Array,Scalar},vm::{self,Limits,Session,Progress,host::Deny}};
+    let p=compile("print(999); fn inc(n:int)->int = n+1; fn echo(a:string[])->string[] = a; fn loopdown(n:int)->int {if n==0 {return 7;} return loopdown(n-1);}").unwrap();
+    let p=codec::decode(&codec::encode(&p).unwrap(),VerifyLimits::default()).unwrap();
+    let id=|name:&str|p.bodies().iter().position(|b|b.name==name).unwrap();
+    let mut out=Vec::new();let mut host=Deny;
+    assert_eq!(vm::invoke_with_host(&p,id("inc"),&[Value::Int(41)],Limits::default(),&mut out,&mut host).unwrap(),Value::Int(42));
+    assert!(out.is_empty());
+    assert!(Session::invoke(&p,0,&[],Limits::default(),&mut out,&mut host).is_err());
+    assert!(Session::invoke(&p,id("inc"),&[Value::Bool(true)],Limits::default(),&mut out,&mut host).is_err());
+    assert!(Session::invoke(&p,id("inc"),&[Value::Int(1)],Limits{call_depth:0,..Default::default()},&mut out,&mut host).is_err());
+    let arg=Value::Array(Array::new(Scalar::String,vec![Value::String("abc".into())]).unwrap());
+    assert!(Session::invoke(&p,id("echo"),std::slice::from_ref(&arg),Limits{string_alloc_bytes:2,..Default::default()},&mut out,&mut host).is_err());
+    let mut s=Session::invoke(&p,id("echo"),std::slice::from_ref(&arg),Limits{output_bytes:2,..Default::default()},&mut out,&mut host).unwrap();
+    assert!(s.run_slice(100).unwrap_err().message.contains("output byte"));assert!(s.result().is_none());drop(s);
+    let mut s=Session::invoke(&p,id("loopdown"),&[Value::Int(500)],Limits{call_depth:1,..Default::default()},&mut out,&mut host).unwrap().with_tail_calls();
+    assert_eq!(s.result(),None);
+    loop{if s.run_slice(37).unwrap()==Progress::Halted{break;}}
+    assert_eq!(s.result(),Some(&Value::Int(7)));assert_eq!(s.metrics().peak_call_depth,1);
+    assert_eq!(s.metrics().tail_calls,500);assert_eq!(s.metrics().output_values,1);
+    drop(s);assert!(out.is_empty());
+    let mut s=Session::invoke(&p,id("inc"),&[Value::Int(1)],Limits::default(),&mut out,&mut host).unwrap();
+    assert!(s.cancel());assert!(s.result().is_none());
+}

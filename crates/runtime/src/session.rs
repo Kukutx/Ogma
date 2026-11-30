@@ -19,7 +19,7 @@ struct Frame{body:usize,pc:usize,slot_base:usize,stack_base:usize}
 enum State{Active,Executing,Halted,Failed(Diagnostic)}
 pub struct Session<'p,'h,S:?Sized,H:?Sized>{
     program:&'p Program,sink:&'h mut S,host:&'h mut H,limits:Limits,
-    state:State,metrics:Metrics,tail_calls:bool,
+    state:State,metrics:Metrics,tail_calls:bool,direct:bool,result:Option<Value>,
     frames:Vec<Frame>,slots:Vec<Option<Value>>,stack:Vec<Value>,
     body:usize,pc:usize,slot_base:usize,stack_base:usize,
 }
@@ -28,8 +28,39 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
     pub fn new(program:&'p Program,limits:Limits,sink:&'h mut S,host:&'h mut H)->Result<Self,Diagnostic>{
         if program.slot_count()>limits.slots||program.slot_count()>limits.work{return Err(error("runtime memory limits exceeded"));}
         Ok(Self{program,sink,host,limits,state:State::Active,metrics:Metrics{peak_slots:program.slot_count(),work:program.slot_count(),..Metrics::default()},
-            tail_calls:false,frames:Vec::new(),slots:vec![None;program.slot_count()],stack:Vec::new(),
+            tail_calls:false,direct:false,result:None,frames:Vec::new(),slots:vec![None;program.slot_count()],stack:Vec::new(),
             body:0,pc:0,slot_base:0,stack_base:0})
+    }
+    /// Invoke a verified function body directly, without running module entry.
+    /// Body zero is not callable; IDs are local to this exact Program.
+    /// Arguments are validated and charged before allocating execution storage.
+    pub fn invoke(program:&'p Program,body:usize,args:&[Value],limits:Limits,sink:&'h mut S,host:&'h mut H)->Result<Self,Diagnostic>{
+        let target=program.bodies().get(body).filter(|b|b.result.is_some()).ok_or_else(||error("invalid function body"))?;
+        if args.len()!=target.params.len()||args.iter().zip(&target.params).any(|(v,t)|v.ty()!=*t){
+            return Err(error("function argument type mismatch"));
+        }
+        if limits.call_depth==0{return Err(error("call depth limit exceeded"));}
+        if limits.stack==0{return Err(error("operand stack limit exceeded"));}
+        if target.slots>limits.slots{return Err(error("slot limit exceeded"));}
+        let mut metrics=Metrics{peak_slots:target.slots,peak_call_depth:1,work:target.slots,..Metrics::default()};
+        if metrics.work>limits.work{return Err(error("work budget exhausted"));}
+        for arg in args{
+            let (bytes,elements)=host::cost(arg).map_err(error)?;
+            metrics.string_alloc_bytes=charge(metrics.string_alloc_bytes,bytes,limits.string_alloc_bytes).ok_or_else(||error("string allocation budget exhausted"))?;
+            metrics.array_alloc_elements=charge(metrics.array_alloc_elements,elements,limits.array_alloc_elements).ok_or_else(||error("array allocation budget exhausted"))?;
+            let work=bytes.checked_add(elements).ok_or_else(||error("work budget exhausted"))?;
+            metrics.work=charge(metrics.work,work,limits.work).ok_or_else(||error("work budget exhausted"))?;
+        }
+        let mut slots=vec![None;target.slots];
+        for (slot,arg) in slots.iter_mut().zip(args){*slot=Some(arg.clone());}
+        Ok(Self{program,sink,host,limits,state:State::Active,metrics,
+            tail_calls:false,direct:true,result:None,frames:Vec::new(),slots,stack:Vec::new(),
+            body,pc:0,slot_base:0,stack_base:0})
+    }
+    /// Available only after a directly invoked function returns successfully.
+    /// Unlike Print, the return value is not sent to the output sink.
+    pub fn result(&self)->Option<&Value>{
+        if matches!(self.state,State::Halted){self.result.as_ref()}else{None}
     }
     /// Opt in to proper tail calls for verified Call/Return pairs.
     /// Fuel counts executed instructions and call depth counts physical frames.
@@ -175,10 +206,10 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 if arg_base>=self.limits.stack{return Err(err("operand stack limit exceeded"));}
                 // The verified return immediately following this call consumes
                 // exactly its result. No other operand may remain in this frame.
-                let tail=self.tail_calls&&!self.frames.is_empty()&&arg_base==self.stack_base&&
+                let tail=self.tail_calls&&(self.direct||!self.frames.is_empty())&&arg_base==self.stack_base&&
                     callee.result==self.program.bodies()[self.body].result&&
                     self.program.bodies()[self.body].code.get(self.pc).is_some_and(|l|matches!(l.instruction,Return));
-                if !tail&&self.frames.len()>=self.limits.call_depth{return Err(err("call depth limit exceeded"));}
+                if !tail&&self.frames.len()+usize::from(self.direct)>=self.limits.call_depth{return Err(err("call depth limit exceeded"));}
                 let next_base=if tail{self.slot_base}else{self.slots.len()};
                 let next_total=charge(next_base,callee.slots,self.limits.slots).ok_or_else(||err("slot limit exceeded"))?;
                 let clear=if tail{self.slots.len()-self.slot_base}else{0};
@@ -191,11 +222,23 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 self.body=*target;self.pc=0;self.slot_base=next_base;self.stack_base=arg_base;
                 self.metrics.calls+=1;
                 self.metrics.peak_slots=self.metrics.peak_slots.max(next_total);
-                self.metrics.peak_call_depth=self.metrics.peak_call_depth.max(self.frames.len());
+                self.metrics.peak_call_depth=self.metrics.peak_call_depth.max(self.frames.len()+usize::from(self.direct));
             }
             Return=>{
                 let value=self.stack.pop().ok_or_else(||err("missing return value"))?;
                 if self.stack.len()!=self.stack_base||Some(value.ty())!=self.program.bodies()[self.body].result{return Err(err("invalid return value"));}
+                if self.frames.is_empty()&&self.direct{
+                    // The return crosses the same resource boundary as Print.
+                    // Do not publish it to the sink or retain it on failure.
+                    if self.metrics.output_values>=self.limits.output_values{return Err(err("output limit exceeded"));}
+                    let (bytes,elements)=host::cost(&value).map_err(err)?;
+                    let next_bytes=charge(self.metrics.output_string_bytes,bytes,self.limits.output_bytes).ok_or_else(||err("output byte limit exceeded"))?;
+                    let next_elements=charge(self.metrics.output_array_elements,elements,self.limits.output_array_elements).ok_or_else(||err("output array element limit exceeded"))?;
+                    let cost=bytes.checked_add(elements).ok_or_else(||err("output work overflow"))?;
+                    self.metrics.work=charge(self.metrics.work,cost,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
+                    self.metrics.output_values+=1;self.metrics.output_string_bytes=next_bytes;self.metrics.output_array_elements=next_elements;
+                    self.result=Some(value);return Ok(true);
+                }
                 let caller=self.frames.pop().ok_or_else(||err("return without caller"))?;
                 self.slots.truncate(self.slot_base);
                 self.body=caller.body;self.pc=caller.pc;self.slot_base=caller.slot_base;self.stack_base=caller.stack_base;
