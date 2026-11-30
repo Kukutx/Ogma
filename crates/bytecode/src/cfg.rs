@@ -157,6 +157,95 @@ impl Graph{
         Ok(Dominance{rpo,parent,intervals})
     }
 }
+/// Sparse dominance frontiers indexed by basic-block ID. Entries are sorted
+/// and unique. A frontier identifies where control-flow definitions may
+/// need to merge, including a loop header in its own frontier.
+#[derive(Debug,Clone)]
+pub struct Frontiers{
+    entries:Vec<Vec<usize>>,
+    reachable:Vec<bool>,
+}
+const MAX_FRONTIER_ENTRIES:usize=2*1024*1024;
+impl Frontiers{
+    /// None denotes an invalid or unreachable block, not an empty frontier.
+    pub fn frontier(&self,block:usize)->Option<&[usize]>{
+        if !self.reachable.get(block).copied().unwrap_or(false){return None;}
+        Some(&self.entries[block])
+    }
+    /// Unpruned iterated dominance frontier for a set of definition blocks.
+    /// The output is a deterministic set of candidate phi-placement blocks.
+    /// The caller still needs liveness and SSA value renaming.
+    pub fn iterated(&self,definitions:&[usize])->Result<Vec<usize>,Diagnostic>{
+        self.iterated_with_budget(definitions,MAX_DOMINANCE_WORK)
+    }
+    pub fn iterated_with_budget(&self,definitions:&[usize],budget:usize)->Result<Vec<usize>,Diagnostic>{
+        let mut work=budget.min(MAX_DOMINANCE_WORK);
+        let mut scheduled=vec![false;self.entries.len()];
+        let mut placed=vec![false;self.entries.len()];
+        let mut pending=Vec::new();
+        for &id in definitions{
+            charge(&mut work)?;
+            if self.frontier(id).is_none(){return Err(dominance_error("invalid frontier definition block"));}
+            if !scheduled[id]{scheduled[id]=true;pending.push(id);}
+        }
+        while let Some(id)=pending.pop(){
+            charge(&mut work)?;
+            for &target in &self.entries[id]{
+                charge(&mut work)?;
+                placed[target]=true;
+                if !scheduled[target]{scheduled[target]=true;pending.push(target);}
+            }
+        }
+        Ok(placed.into_iter().enumerate().filter_map(|(id,yes)|yes.then_some(id)).collect())
+    }
+}
+impl Graph{
+    /// Compute frontiers from this graph's own dominator tree. Separate
+    /// dominance and frontier work budgets keep both phases bounded.
+    pub fn dominance_frontiers(&self)->Result<Frontiers,Diagnostic>{
+        self.dominance_frontiers_with_budget(MAX_DOMINANCE_WORK)
+    }
+    pub fn dominance_frontiers_with_budget(&self,budget:usize)->Result<Frontiers,Diagnostic>{
+        let d=self.dominance_with_budget(budget)?;
+        let mut work=budget.min(MAX_DOMINANCE_WORK);
+        let n=self.blocks.len();
+        let mut incoming=vec![Vec::<usize>::new();n];
+        let mut reachable=vec![false;n];
+        for &id in d.reverse_postorder(){
+            reachable[id]=true;
+            for (edge,pc) in self.blocks[id].successors.iter().copied().enumerate(){
+                charge(&mut work)?;
+                if let Some(pc)=pc{
+                    let target=self.block_at(pc).ok_or_else(||dominance_error("invalid frontier successor"))?;
+                    if edge==0||self.blocks[id].successors[0]!=Some(pc){incoming[target].push(id);}
+                }
+            }
+        }
+        let mut entries=vec![Vec::<usize>::new();n];
+        let mut total=0usize;
+        // Visit targets by block ID, so appending produces sorted sets.
+        // Walk from each reachable predecessor towards idom(target). Entry
+        // has no idom; a back edge to entry must also produce its frontier.
+        for (target,preds) in incoming.iter().enumerate(){
+            charge(&mut work)?;
+            let stop=d.immediate_dominator(target);
+            for &pred in preds{
+                let mut runner=Some(pred);
+                while runner!=stop{
+                    charge(&mut work)?;
+                    let id=runner.ok_or_else(||dominance_error("invalid frontier ancestor"))?;
+                    // If the target was already added on a previous walk,
+                    // that walk covered all remaining ancestors as well.
+                    if entries[id].last()==Some(&target){break;}
+                    if total==MAX_FRONTIER_ENTRIES{return Err(dominance_error("frontier entry limit exceeded"));}
+                    entries[id].push(target);total+=1;
+                    runner=d.immediate_dominator(id);
+                }
+            }
+        }
+        Ok(Frontiers{entries,reachable})
+    }
+}
 #[cfg(test)]
 mod dominance_tests{
     use super::*;
@@ -177,6 +266,16 @@ mod dominance_tests{
         assert_eq!(d.immediate_dominator(id(8)),None);
         assert_eq!(d.reverse_postorder().len(),6);
         assert!(g.dominance_with_budget(1).is_err());
+        let f=g.dominance_frontiers().unwrap();
+        assert_eq!(f.frontier(id(2)),Some(&[id(4)][..]));
+        assert_eq!(f.frontier(id(3)),Some(&[id(4)][..]));
+        assert_eq!(f.frontier(id(4)),Some(&[id(4)][..]));
+        assert_eq!(f.frontier(id(6)),Some(&[id(4)][..]));
+        assert_eq!(f.frontier(id(8)),None);
+        assert_eq!(f.iterated(&[id(2),id(2)]).unwrap(),vec![id(4)]);
+        assert!(f.iterated(&[id(8)]).is_err());
+        assert!(f.iterated_with_budget(&[id(2)],1).is_err());
+        assert!(g.dominance_frontiers_with_budget(1).is_err());
     }
     #[test]fn iterative_dominance_agrees_with_path_removal_model(){
         use Instruction::*;
@@ -194,6 +293,16 @@ mod dominance_tests{
             code.push(Halt);
             let g=graph(code);let d=g.dominance().unwrap();
             let reachable=g.reachable().unwrap();
+            let f=g.dominance_frontiers().unwrap();
+            for a in 0..g.blocks().len(){
+                if !reachable[a]{assert_eq!(f.frontier(a),None);continue;}
+                let expected:Vec<_>=(0..g.blocks().len()).filter(|&b|{
+                    reachable[b]&&!(a!=b&&d.dominates(a,b))&&
+                    g.blocks().iter().enumerate().any(|(pred,block)|
+                        d.dominates(a,pred)&&block.successors.into_iter().flatten().any(|pc|g.block_at(pc)==Some(b)))
+                }).collect();
+                assert_eq!(f.frontier(a).unwrap(),expected);
+            }
             for a in 0..g.blocks().len(){
                 // In a reference walk that excludes a, b is dominated by
                 // a exactly when b was reachable but cannot still be reached.
@@ -209,6 +318,20 @@ mod dominance_tests{
                 for b in 0..visited.len(){assert_eq!(d.dominates(a,b),reachable[b]&&!visited[b]);}
             }
         }
+    }
+    #[test]fn iterated_frontier_handles_entry_backedges_and_transitive_merges(){
+        use Instruction::*;
+        let g=graph(vec![Push(Value::Bool(true)),JumpFalse(3),Jump(0),Halt]);
+        let f=g.dominance_frontiers().unwrap();
+        assert_eq!(f.frontier(0),Some(&[0][..]));
+        assert_eq!(f.iterated(&[1]).unwrap(),vec![0]);
+        // A definition in the inner branch reaches the inner merge and
+        // subsequently the outer merge through its newly placed candidate.
+        let g=graph(vec![Push(Value::Bool(true)),JumpFalse(8),
+            Push(Value::Bool(true)),JumpFalse(5),Jump(6),Jump(6),Jump(9),
+            Halt,Jump(9),Halt]);
+        let f=g.dominance_frontiers().unwrap();let id=|pc|g.block_at(pc).unwrap();
+        assert_eq!(f.iterated(&[id(4)]).unwrap(),vec![id(6),id(9)]);
     }
     #[test]fn long_chains_do_not_use_the_native_stack(){
         use Instruction::*;
