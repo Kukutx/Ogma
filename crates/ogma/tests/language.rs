@@ -780,3 +780,29 @@ fn slot_packing_reuses_disjoint_exact_types_and_preserves_loop_carried_values(){
     let q=codec::decode(&codec::encode(&q).unwrap(),limits).unwrap();
     assert_eq!(vm::execute(&q,100).unwrap().output,vec![Value::Int(5),Value::Int(6),Value::Int(4)]);
 }
+
+#[test]
+fn compact_pipeline_removes_discarded_pure_values_without_suppressing_effects(){
+    use ogma::{bytecode::{codec,VerifyLimits,HostSignature,Type},optimizer,vm::{self,Limits,host::Registry}};
+    let source="extern fn tick()->int; let unused=123; let effect=tick(); let a=7; print(a);";
+    let p=ogma::compile_named("compact.ogm",source).unwrap();
+    let limits=VerifyLimits::default();
+    let q=optimizer::optimize_compact(&p,limits).unwrap();
+    assert!(q.instruction_count()<p.instruction_count());
+    assert!(q.slot_count()<p.slot_count());
+    let q=codec::decode(&codec::encode(&q).unwrap(),limits).unwrap();
+    let mut calls=0;
+    let mut host=Registry::new();
+    host.register(HostSignature{name:"tick".into(),params:vec![],result:Type::Int},|_|{calls+=1;Ok(Value::Int(42))}).unwrap();
+    for program in [&p,&q]{
+        let mut out=Vec::new();
+        vm::execute_with_host(program,Limits::default(),&mut out,&mut host).unwrap();
+        assert_eq!(out,vec![Value::Int(7)]);
+    }
+    drop(host);assert_eq!(calls,2);
+    for source in ["let dead=1/0; print(7);","let dead=[1][2];print(7);","let dead=9223372036854775807+1;print(7);"]{
+        let p=ogma::compile_named("fault.ogm",source).unwrap();
+        let q=optimizer::optimize_compact(&p,limits).unwrap();
+        assert_eq!(vm::execute(&p,100).unwrap_err(),vm::execute(&q,100).unwrap_err());
+    }
+}

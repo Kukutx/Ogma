@@ -5,6 +5,8 @@ mod propagation;
 pub use propagation::ConstantPropagation;
 mod liveness;
 pub use liveness::{DeadStores,SlotPacking};
+mod discard;
+pub use discard::DiscardPure;
 pub trait Pass {
     fn name(&self)->&str;
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>;
@@ -146,6 +148,11 @@ fn simplify(body:&Body)->Result<Body,Diagnostic>{
         }
     }
     Ok(Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output})
+}
+/// Opt-in compact pipeline. Unlike the default pipeline this also changes
+/// physical local-slot requirements and removes discarded pure operations.
+pub fn optimize_compact(program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
+    optimize(program,&[&ConstantFold,&ControlFlowSimplify,&DeadStores,&DiscardPure,&SlotPacking],limits)
 }
 /// Single default pipeline shared by library and CLI.
 pub fn optimize_default(program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
