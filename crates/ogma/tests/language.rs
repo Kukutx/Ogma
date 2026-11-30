@@ -806,3 +806,31 @@ fn compact_pipeline_removes_discarded_pure_values_without_suppressing_effects(){
         assert_eq!(vm::execute(&p,100).unwrap_err(),vm::execute(&q,100).unwrap_err());
     }
 }
+
+#[test]
+fn scoped_link_bindings_keep_independent_import_names_and_types(){
+    use ogma::{bytecode::{codec,link::{self,Library,Binding,ScopedBinding,Importer},VerifyLimits},vm};
+    let limits=VerifyLimits::default();
+    let main=ogma::compile_named("main.ogm","extern fn value(n:int)->int; extern fn from_lib(b:bool)->int; print(value(20)); print(from_lib(true));").unwrap();
+    let lib=ogma::compile_named("lib.ogm","extern fn value(b:bool)->int; fn from_lib(b:bool)->int = value(b);").unwrap();
+    let ints=ogma::compile_named("ints.ogm","fn f(n:int)->int = n+1;").unwrap();
+    let bools=ogma::compile_named("bools.ogm","fn f(b:bool)->int {if b {return 42;} return 0;}").unwrap();
+    let libraries=[Library{namespace:"lib",program:&lib},Library{namespace:"ints",program:&ints},Library{namespace:"bools",program:&bools}];
+    let bind=|importer,import,library|ScopedBinding{importer,binding:Binding{import,library,function:1}};
+    let bindings=[bind(Importer::Entry,"value",1),bind(Importer::Entry,"from_lib",0),bind(Importer::Library(0),"value",2)];
+    let linked=link::link_scoped(&main,&libraries,&bindings,limits).unwrap();
+    let bytes=codec::encode(&linked).unwrap();
+    let q=codec::decode(&bytes,limits).unwrap();
+    assert_eq!(vm::execute(&q,1000).unwrap().output,vec![Value::Int(21),Value::Int(42)]);
+    assert!(link::reachability(&q,&[]).unwrap().hosts.is_empty());
+    assert_eq!(codec::encode(&link::link_scoped(&main,&libraries,&bindings,limits).unwrap()).unwrap(),bytes);
+    assert!(link::link_scoped(&main,&libraries,&[bind(Importer::Library(3),"value",1)],limits).is_err());
+    assert!(link::link_scoped(&main,&libraries,&[bind(Importer::Entry,"value",1),bind(Importer::Entry,"value",1)],limits).is_err());
+    assert!(link::link_scoped(&main,&libraries,&[bind(Importer::Entry,"missing",1)],limits).is_err());
+    assert!(link::link_scoped(&main,&libraries,&[bind(Importer::Entry,"value",2)],limits).unwrap_err().message.contains("signature"));
+    // A name binding in the entry must not grant a replacement in a library.
+    let partial=link::link_scoped(&main,&libraries,&bindings[..2],limits).unwrap();
+    assert_eq!(link::reachability(&partial,&[]).unwrap().hosts.len(),1);
+    assert!(vm::execute(&partial,1000).is_err());
+    assert!(link::link(&main,&libraries,&[Binding{import:"value",library:1,function:1}],limits).is_err());
+}

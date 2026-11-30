@@ -7,6 +7,13 @@ pub struct Library<'a>{pub namespace:&'a str,pub program:&'a Program}
 /// The import is a complete host capability name, not an implicit name match.
 /// Function IDs are local to the selected library. Body zero is not callable.
 pub struct Binding<'a>{pub import:&'a str,pub library:usize,pub function:usize}
+/// Select the input artifact whose imports a binding is allowed to replace.
+/// Library indices refer to the exact supplied library list.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+pub enum Importer{Entry,Library(usize)}
+pub struct ScopedBinding<'a>{pub importer:Importer,pub binding:Binding<'a>}
+#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+enum Scope{Global,Local(Importer)}
 fn error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
 fn identifier(s:&str)->bool{
     let mut bytes=s.bytes();
@@ -17,7 +24,18 @@ fn identifier(s:&str)->bool{
 /// linked result is reverified, preserving the original artifact format.
 /// All inputs must either have source maps or all omit them.
 pub fn link(entry:&Program,libraries:&[Library<'_>],bindings:&[Binding<'_>],limits:VerifyLimits)->Result<Program,Diagnostic>{
-    if libraries.len()>4095||bindings.len()>4096{return Err(error("link metadata capacity exceeded"));}
+    if bindings.len()>4096{return Err(error("link metadata capacity exceeded"));}
+    link_impl(entry,libraries,bindings.iter().map(|b|(Scope::Global,b)),false,limits)
+}
+/// Bind each input artifact independently. Identical import names in two
+/// artifacts may resolve to different functions, even with different types.
+/// Unbound imports retain their original host capability identity.
+pub fn link_scoped(entry:&Program,libraries:&[Library<'_>],bindings:&[ScopedBinding<'_>],limits:VerifyLimits)->Result<Program,Diagnostic>{
+    if bindings.len()>4096{return Err(error("link metadata capacity exceeded"));}
+    link_impl(entry,libraries,bindings.iter().map(|b|(Scope::Local(b.importer),&b.binding)),true,limits)
+}
+fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterator<Item=(Scope,&'b Binding<'a>)>,scoped:bool,limits:VerifyLimits)->Result<Program,Diagnostic> where 'a:'b{
+    if libraries.len()>4095{return Err(error("link metadata capacity exceeded"));}
     let mapped=entry.source_map().is_some();
     let mut names=BTreeSet::new();
     let mut namespaces=BTreeSet::new();
@@ -34,15 +52,17 @@ pub fn link(entry:&Program,libraries:&[Library<'_>],bindings:&[Binding<'_>],limi
     }
     if instructions>limits.instructions{return Err(error("linked instruction limit exceeded"));}
     let mut imports=BTreeMap::new();
-    for binding in bindings{
+    for (scope,binding) in bindings{
+        if matches!(scope,Scope::Local(Importer::Library(i)) if i>=libraries.len()){return Err(error("invalid binding importer"));}
         let lib=libraries.get(binding.library).ok_or_else(||error("invalid binding library"))?;
         let body=lib.program.bodies().get(binding.function).filter(|b|b.result.is_some()).ok_or_else(||error("invalid binding function"))?;
-        if imports.insert(binding.import,(bases[binding.library]+binding.function,body)).is_some(){return Err(error("duplicate import binding"));}
+        if imports.insert((scope,binding.import),(bases[binding.library]+binding.function,body)).is_some(){return Err(error("duplicate import binding"));}
     }
     let mut used=BTreeSet::new();
     let mut map=SourceMap::default();
     let mut bodies=Vec::with_capacity(count);
-    let mut append=|program:&Program,namespace:&str,base:usize,skip:usize|->Result<(),Diagnostic>{
+    let mut append=|program:&Program,namespace:&str,base:usize,skip:usize,importer:Importer|->Result<(),Diagnostic>{
+        let scope=if scoped{Scope::Local(importer)}else{Scope::Global};
         let offset=match program.source_map(){Some(source)=>map.append_map(source)?,None=>0};
         for original in program.bodies().iter().skip(skip){
             let mut body:Body=original.clone();
@@ -55,12 +75,12 @@ pub fn link(entry:&Program,libraries:&[Library<'_>],bindings:&[Binding<'_>],limi
                 match &loc.instruction{
                     Instruction::Call(id)=>loc.instruction=Instruction::Call(base+*id),
                     Instruction::HostCall(sig)=>{
-                        if let Some((id,target))=imports.get(sig.name.as_str()){
+                        if let Some((key,(id,target)))=imports.get_key_value(&(scope,sig.name.as_str())){
                             if sig.params!=target.params||Some(sig.result)!=target.result{
                                 let e=Diagnostic::new(loc.span,"linked import signature mismatch");
                                 return Err(if mapped{map.annotate(e)}else{e});
                             }
-                            used.insert(sig.name.to_string());
+                            used.insert(*key);
                             loc.instruction=Instruction::Call(*id);
                         }
                     }
@@ -71,8 +91,8 @@ pub fn link(entry:&Program,libraries:&[Library<'_>],bindings:&[Binding<'_>],limi
         }
         Ok(())
     };
-    append(entry,"",0,0)?;
-    for (i,lib) in libraries.iter().enumerate(){append(lib.program,lib.namespace,bases[i],1)?;}
+    append(entry,"",0,0,Importer::Entry)?;
+    for (i,lib) in libraries.iter().enumerate(){append(lib.program,lib.namespace,bases[i],1,Importer::Library(i))?;}
     if used.len()!=imports.len(){return Err(error("unused import binding"));}
     let program=Program::module(bodies,limits).map_err(|e|if mapped{map.annotate(e)}else{e})?;
     if mapped{program.with_source_map(map)}else{Ok(program)}
