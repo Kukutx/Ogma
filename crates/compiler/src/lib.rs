@@ -18,7 +18,9 @@ impl<'a> MatchKey<'a>{
 }
 #[derive(Clone)]
 struct Signature { id: Option<usize>, params: Vec<Type>, result: Type }
+mod ast;
 pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
+    ast::validate(stmts)?;
     let mut signatures = HashMap::new();
     let mut declarations = Vec::new();
     for s in stmts {
