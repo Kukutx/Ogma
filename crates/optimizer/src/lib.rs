@@ -10,7 +10,7 @@ pub use discard::DiscardPure;
 pub mod local_ssa;
 pub mod stack_ssa;
 mod ssa_constants;
-pub use ssa_constants::SsaConstants;
+pub use ssa_constants::{SsaConstants,SsaConditionalConstants};
 pub trait Pass {
     fn name(&self)->&str;
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>;
