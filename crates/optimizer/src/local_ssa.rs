@@ -66,13 +66,13 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,remaining:&mut usi
 fn build_impl(program:&Program,body_id:usize,work:&mut usize)->Result<(LocalSsa,Graph),Diagnostic>{
     let body=program.bodies().get(body_id).ok_or_else(||error("invalid local SSA body"))?;
     if body.slots>MAX_ITEMS||body.code.len()>MAX_ITEMS{return Err(error("local SSA body limit exceeded"));}
-    charge(work,body.slots.checked_add(body.code.len()).ok_or_else(||error("local SSA size overflow"))?)?;
     // A verified body with no local slots has no local definitions, uses
-    // or phi nodes. Do not spend liveness/dominance budgets on empty facts.
+    // or phi nodes. Charge only actual graph construction in this case.
     if body.slots==0{
-        let graph=Graph::build(&body.code)?;
+        let graph=Graph::build_with_remaining(&body.code,work)?;
         return Ok((LocalSsa{versions:Vec::new(),phis:Vec::new(),accesses:Vec::new()},graph));
     }
+    charge(work,body.slots.checked_add(body.code.len()).ok_or_else(||error("local SSA size overflow"))?)?;
     let (graph,live)=crate::liveness::analyze_reachable(body,work).ok_or_else(||error("local SSA liveness limit exceeded"))?;
     let (dom,frontiers)=graph.dominance_and_frontiers_with_remaining(work)?;
     let blocks=graph.blocks();let n=blocks.len();
@@ -199,12 +199,12 @@ mod tests{
     #[test]fn slotless_bodies_do_not_spend_dominance_or_liveness_budget(){
         use Instruction::*;
         let p=Program::new(code(vec![Jump(1),Jump(2),Halt]),0,VerifyLimits::default()).unwrap();
-        let mut work=3;
+        let mut work=6;
         let (ssa,graph)=build_with_graph(&p,0,&mut work).unwrap();
         assert_eq!(work,0);
         assert!(ssa.versions.is_empty()&&ssa.phis.is_empty()&&ssa.accesses.is_empty());
         assert_eq!(graph.blocks().len(),3);
-        assert!(build_with_budget(&p,0,2).is_err());
+        assert!(build_with_budget(&p,0,5).is_err());
     }
     #[test]fn unreachable_blocks_do_not_consume_dense_liveness_capacity(){
         use Instruction::*;

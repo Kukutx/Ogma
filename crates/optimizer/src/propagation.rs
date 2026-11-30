@@ -116,9 +116,9 @@ pub(crate) fn replacements(body:&Body,bodies:&[Body],work:&mut usize)->Option<Ve
         if matches!(loc.instruction,Instruction::Load(_)){has_load=true;break;}
     }
     if !has_load{return Some(Vec::new());}
-    // Graph construction is a separate traversal.
-    charge(work,body.code.len())?;
-    let graph=Graph::build(&body.code).ok()?;
+    // The shared graph builder admits its PC index and block table
+    // from this pass's remaining allowance before allocating either.
+    let graph=Graph::build_with_remaining(&body.code,work).ok()?;
     let states=analyze(body,bodies,&graph,work)?;
     let mut changes=Vec::new();
     for (id,block) in graph.blocks().iter().enumerate(){
@@ -159,6 +159,14 @@ mod tests{
     use ogma_bytecode::Instruction::*;
     use ogma_bytecode::Located;
     use ogma_diagnostics::Span;
+    #[test]fn propagation_does_not_allocate_unadmitted_graph_blocks(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let p=Program::new(vec![loc(Push(Value::Int(7))),loc(Store(0)),loc(Load(0)),loc(Print),loc(Jump(5)),loc(Halt)],1,VerifyLimits::default()).unwrap();
+        let body=&p.bodies()[0];
+        let mut work=3+body.code.len()+1;
+        assert!(replacements(body,p.bodies(),&mut work).is_none());
+        assert_eq!(work,1);
+    }
     #[test]fn propagation_budget_fails_closed_without_rewriting(){
         let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
         let p=Program::new(vec![loc(Push(Value::Int(7))),loc(Store(0)),loc(Load(0)),loc(Print),loc(Halt)],1,VerifyLimits::default()).unwrap();
@@ -189,7 +197,7 @@ mod tests{
         let mut work=MAX_WORK;
         analyze(body,p.bodies(),&graph,&mut work).unwrap();
         let analysis=MAX_WORK-work;
-        let mut insufficient=3+body.code.len()+analysis+1;
+        let mut insufficient=3+body.code.len()+graph.blocks().len()+analysis+1;
         assert!(replacements(body,p.bodies(),&mut insufficient).is_none());
         let mut full=MAX_WORK;
         assert_eq!(replacements(body,p.bodies(),&mut full),Some(vec![(2,Constant::Int(7))]));

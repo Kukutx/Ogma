@@ -33,11 +33,11 @@ pub(crate) fn analyze_reachable(body:&Body,work:&mut usize)->Option<(Graph,Vec<V
     analyze_mode(body,work,true)
 }
 fn analyze_mode(body:&Body,work:&mut usize,reachable_only:bool)->Option<(Graph,Vec<Vec<u64>>)> {
-    charge(work,body.code.len())?;
-    let graph=Graph::build(&body.code).ok()?;
+    let graph=Graph::build_with_remaining(&body.code,work).ok()?;
     let blocks=graph.blocks();let words=body.slots.div_ceil(64);
     let count=blocks.len();
     if count>MAX_WORDS{return None;}
+    // This charge covers the separate active-block mask, not the graph.
     charge(work,count)?;
     let active=if reachable_only{
         // Reachability visits each block and at most two outgoing edges.
