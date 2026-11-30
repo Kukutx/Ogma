@@ -127,10 +127,12 @@ pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
     }
     // Public callers can construct tokens without using the lexer. Reject
     // invalid scalar literals and source spans before creating an AST.
+    let mut previous_end=0;
     for token in &tokens{
-        if token.span.start>token.span.end||token.span.end>u32::MAX as usize{
+        if token.span.start<previous_end||token.span.start>token.span.end||token.span.end>u32::MAX as usize{
             return Err(Diagnostic::new(token.span,"invalid token span"));
         }
+        previous_end=token.span.end;
         match &token.kind{
             Kind::Float(v) if !v.is_finite()=>return Err(Diagnostic::new(token.span,"non-finite float")),
             Kind::String(v) if v.len()>MAX_STRING_BYTES=>return Err(Diagnostic::new(token.span,"string size limit exceeded")),
@@ -428,6 +430,17 @@ mod token_boundary_tests{
         }
         let mut t=token(Kind::Int(1));t.span=Span{start:2,end:1};
         assert!(parse(vec![t,token(Kind::Eof)]).unwrap_err().message.contains("token span"));
+    }
+    #[test]fn raw_token_spans_must_be_monotone_and_nonoverlapping(){
+        let mut tokens=crate::lexer::lex("print(1+2);").unwrap();
+        let original=tokens.clone();
+        let i=tokens.iter().position(|t|matches!(t.kind,Kind::Int(2))).unwrap();
+        tokens[i].span=Span{start:0,end:1};
+        assert!(parse(tokens).unwrap_err().message.contains("invalid token span"));
+        let mut tokens=original;
+        tokens[i].span.start=tokens[i-1].span.start;
+        assert!(parse(tokens).unwrap_err().message.contains("invalid token span"));
+        assert!(parse(crate::lexer::lex("print(1)\nprint(2)").unwrap()).is_ok());
     }
     #[test]fn moving_token_text_preserves_function_tail_and_assignment(){
         let ast=parse(crate::lexer::lex("fn f()->string { let mut value=\"first\"; value=\"second\"; value }").unwrap()).unwrap();

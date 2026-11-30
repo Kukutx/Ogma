@@ -72,7 +72,7 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Res
     let (dom,frontiers)=graph.dominance_and_frontiers(budget)?;
     let blocks=graph.blocks();let n=blocks.len();
     charge(&mut work,n)?;
-    let types=program.local_types(body_id)?;
+    let types=program.local_types_with_budget(body_id,&mut work)?;
     let mut defs=vec![Vec::<usize>::new();body.slots];
     for entries in defs.iter_mut().take(body.params.len()){entries.push(0);}
     // Ascending block order deduplicates definitions within the same block.

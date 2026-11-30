@@ -196,8 +196,12 @@ impl Pass for SlotPacking{
         let mut changes=Vec::with_capacity(program.bodies().len());
         for (id,body) in program.bodies().iter().enumerate(){
             let changed=if body.slots>body.params.len()&&work>0{
-                let types=program.local_types(id)?;
-                pack(body,&types,&mut work)
+                // An optional pass must not replenish the global work
+                // allowance during type recovery or publish partial analysis.
+                match program.local_types_with_budget(id,&mut work){
+                    Ok(types)=>pack(body,&types,&mut work),
+                    Err(_)=>None,
+                }
             }else{None};
             changes.push(changed);
         }

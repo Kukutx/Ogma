@@ -110,10 +110,20 @@ impl Program {
     /// extra type table in every loaded module. Unreachable-only or unused
     /// slots have no known type. This uses the same bounded verifier.
     pub fn local_types(&self,id:usize)->Result<Vec<Option<Type>>,Diagnostic>{
+        let mut work=verify::MAX_WORK;
+        self.local_types_with_budget(id,&mut work)
+    }
+    /// Recompute types using a caller-owned remaining work allowance.
+    /// Successful work and work done before an analysis failure are charged.
+    /// No partial type table is returned; the verifier's own ceiling remains.
+    pub fn local_types_with_budget(&self,id:usize,work:&mut usize)->Result<Vec<Option<Type>>,Diagnostic>{
         let body=self.bodies.get(id).ok_or_else(||Diagnostic::new(Span{start:0,end:0},"invalid function body"))?;
         let limits=VerifyLimits{instructions:self.instructions,slots:self.max_slots,stack:self.max_stack};
-        let mut work=verify::MAX_WORK;
-        verify::verify(body,&self.bodies,limits,&mut work).map(|(_,types)|types)
+        let allowance=(*work).min(verify::MAX_WORK);
+        let mut remaining=allowance;
+        let result=verify::verify(body,&self.bodies,limits,&mut remaining).map(|(_,types)|types);
+        *work-=allowance-remaining;
+        result
     }
     /// Recheck caller limits against the facts recorded by the verifier.
     /// Bodies are immutable; no dataflow analysis or code clone is needed.
@@ -250,5 +260,26 @@ mod typed_tests{
             Push(Value::Int(1)),Store(64),Jump(7),
             Push(Value::Bool(false)),Store(64),Halt];
         assert!(p(bad,65).unwrap_err().message.contains("local type changed"));
+    }
+}
+
+#[cfg(test)]
+mod local_type_budget_tests{
+    use super::*;
+    #[test]fn type_queries_charge_the_callers_shared_budget(){
+        use Instruction::*;
+        let span=Span{start:0,end:0};
+        let p=Program::new(vec![Push(Value::Int(7)),Store(0),Load(0),Print,Halt]
+            .into_iter().map(|instruction|Located{instruction,span}).collect(),1,VerifyLimits::default()).unwrap();
+        let mut empty=0;
+        assert!(p.local_types_with_budget(0,&mut empty).is_err());
+        let mut work=1024;
+        assert_eq!(p.local_types_with_budget(0,&mut work).unwrap(),vec![Some(Type::Int)]);
+        let cost=1024-work;assert!(cost>5);
+        let mut exact=cost;assert!(p.local_types_with_budget(0,&mut exact).is_ok());assert_eq!(exact,0);
+        let mut short=cost-1;assert!(p.local_types_with_budget(0,&mut short).is_err());assert!(short<cost-1);
+        let mut shared=cost*2;assert!(p.local_types_with_budget(0,&mut shared).is_ok());
+        assert!(p.local_types_with_budget(0,&mut shared).is_ok());assert_eq!(shared,0);
+        assert!(p.local_types_with_budget(0,&mut shared).is_err());
     }
 }

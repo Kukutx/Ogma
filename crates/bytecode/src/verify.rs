@@ -23,14 +23,19 @@ fn charge(work:&mut usize,n:usize,loc:&crate::Located)->Result<(),Diagnostic>{
 pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usize)->Result<(usize,Vec<Option<Type>>),Diagnostic>{
     use Instruction::*;
     let code=&body.code;
-    let graph=crate::cfg::Graph::build(code)?;
-    let blocks=graph.blocks();
-    let mut states:Vec<Option<State>>=vec![None;blocks.len()];
-    let mut queued=vec![false;blocks.len()];
     let words=body.slots.div_ceil(64);
     let mut retained=body.slots.checked_add(words).filter(|n|*n<=MAX_STATE_WORDS)
         .ok_or_else(||Diagnostic::new(code[0].span,"type analysis memory limit exceeded"))?;
+    // Account for structural graph construction even for mostly dead code,
+    // before allocating its PC/block indices. State payloads are charged
+    // separately below, including zero-slot and zero-stack bodies.
+    charge(work,code.len(),&code[0])?;
     charge(work,retained,&code[0])?;
+    let graph=crate::cfg::Graph::build(code)?;
+    let blocks=graph.blocks();
+    charge(work,blocks.len(),&code[0])?;
+    let mut states:Vec<Option<State>>=vec![None;blocks.len()];
+    let mut queued=vec![false;blocks.len()];
     let mut initial=State{initialized:vec![0;words],stack:Vec::new()};
     // Static slot types need only one table per body. Initialization is
     // a separate must-property; joins intersect bits, not type vectors.
