@@ -4,7 +4,7 @@ mod publish;
 mod linking;
 use ogma::bytecode::{Backend, TextBackend, VerifyLimits, codec};
 fn main()->ExitCode{
-    match entry(){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");ExitCode::FAILURE}}
+    match entry(){Ok(())=>ExitCode::SUCCESS,Err(e)=>{let _=writeln!(io::stderr().lock(),"{e}");ExitCode::FAILURE}}
 }
 fn read(path:&str,max:usize)->Result<Vec<u8>,Box<dyn std::error::Error>>{
     let reader:Box<dyn Read>=if path=="-"{Box::new(io::stdin())}else{Box::new(std::fs::File::open(path)?)};
@@ -23,7 +23,11 @@ impl ogma::modules::ModuleResolver for DirectoryResolver{
     }
 }
 fn entry()->Result<(),Box<dyn std::error::Error>>{
-    let args:Vec<String>=std::env::args().skip(1).collect();
+    // args() panics on non-Unicode native arguments. The current CLI
+    // accepts UTF-8 filenames/options only; report unsupported input.
+    let args:Vec<String>=std::env::args_os().skip(1).map(|arg|
+        arg.into_string().map_err(|_|"non-UTF8 command argument")
+    ).collect::<Result<_,_>>()?;
     let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|build-compact|exec|exec-isolated|exec-limited> <file|-> [fuel|output|timeout-ms]; ogma link <entry> <output> [--library NAME FILE] [--bind IMPORT NAME FUNCTION | --bind-from FROM IMPORT NAME FUNCTION]")?.as_str();
     if command=="link"{return linking::run(&args[1..]);}
     let path=args.get(1).ok_or("missing input path")?;
@@ -64,9 +68,14 @@ fn entry()->Result<(),Box<dyn std::error::Error>>{
         _=>program,
     };
     match command{
-        "check" if args.len()==2=>println!("OK"),
-        "emit" if args.len()==2=>print!("{}",TextBackend.emit(&program)?),
-        "run"=>{let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);for value in ogma::vm::execute(&program,fuel).map_err(annotate)?.output{println!("{value}");}},
+        "check" if args.len()==2=>writeln!(io::stdout().lock(),"OK")?,
+        "emit" if args.len()==2=>io::stdout().lock().write_all(TextBackend.emit(&program)?.as_bytes())?,
+        "run"=>{
+            let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);
+            let result=ogma::vm::execute(&program,fuel).map_err(annotate)?;
+            let mut stdout=io::stdout().lock();
+            for value in result.output{writeln!(stdout,"{value}")?;}
+        },
         "build"|"build-opt"|"build-compact"=>{let output=args.get(2).ok_or("missing output module path")?;let artifact=codec::encode(&program)?;
             publish::new_file(std::path::Path::new(output),&artifact)?;
         },

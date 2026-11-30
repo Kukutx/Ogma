@@ -119,6 +119,14 @@ pub enum StmtKind {
     Block(Vec<Stmt>), If(Expr, Box<Stmt>, Option<Box<Stmt>>), While(Expr, Box<Stmt>), For(String,Expr,Expr,Box<Stmt>), Loop(Box<Stmt>), Break, Continue,
 }
 pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
+    validate_tokens(&tokens,crate::MAX_TOKENS,crate::MAX_SOURCE_BYTES)?;
+    let mut p = Parser { tokens, i: 0, depth: 0 };
+    let mut stmts = Vec::new();
+    while !p.at(&Kind::Eof) { if !p.eat(&Kind::Semi){stmts.push(p.statement()?);} }
+    Ok(stmts)
+}
+fn validate_tokens(tokens:&[Token],max_tokens:usize,max_text:usize)->Result<(),Diagnostic>{
+    if tokens.len()>max_tokens{return Err(Diagnostic::new(Span{start:0,end:0},"token count limit exceeded"));}
     if !matches!(tokens.last().map(|t| &t.kind), Some(Kind::Eof)) {
         return Err(Diagnostic::new(Span { start: 0, end: 0 }, "missing EOF token"));
     }
@@ -128,7 +136,8 @@ pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
     // Public callers can construct tokens without using the lexer. Reject
     // invalid scalar literals and source spans before creating an AST.
     let mut previous_end=0;
-    for token in &tokens{
+    let mut remaining=max_text;
+    for token in tokens{
         if token.span.start<previous_end||token.span.start>token.span.end||token.span.end>u32::MAX as usize{
             return Err(Diagnostic::new(token.span,"invalid token span"));
         }
@@ -136,13 +145,20 @@ pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
         match &token.kind{
             Kind::Float(v) if !v.is_finite()=>return Err(Diagnostic::new(token.span,"non-finite float")),
             Kind::String(v) if v.len()>MAX_STRING_BYTES=>return Err(Diagnostic::new(token.span,"string size limit exceeded")),
+            Kind::String(v)|Kind::Ident(v)=>{
+                remaining=remaining.checked_sub(v.len()).ok_or_else(||Diagnostic::new(token.span,"token text budget exceeded"))?;
+                if matches!(token.kind,Kind::Ident(_)){
+                    let mut bytes=v.bytes();
+                    if !bytes.next().is_some_and(|b|b.is_ascii_alphabetic()||b==b'_')||
+                        !bytes.all(|b|b.is_ascii_alphanumeric()||b==b'_'){
+                        return Err(Diagnostic::new(token.span,"invalid identifier token"));
+                    }
+                }
+            }
             _=>{}
         }
     }
-    let mut p = Parser { tokens, i: 0, depth: 0 };
-    let mut stmts = Vec::new();
-    while !p.at(&Kind::Eof) { if !p.eat(&Kind::Semi){stmts.push(p.statement()?);} }
-    Ok(stmts)
+    Ok(())
 }
 struct Parser { tokens: Vec<Token>, i: usize, depth: u16 }
 impl Parser {
@@ -430,6 +446,24 @@ mod token_boundary_tests{
         }
         let mut t=token(Kind::Int(1));t.span=Span{start:2,end:1};
         assert!(parse(vec![t,token(Kind::Eof)]).unwrap_err().message.contains("token span"));
+    }
+    #[test]fn public_token_boundary_enforces_count_and_aggregate_text(){
+        let tokens=vec![token(Kind::Ident("abc".into())),token(Kind::String("de".into())),token(Kind::Eof)];
+        assert!(validate_tokens(&tokens,3,5).is_ok());
+        assert!(validate_tokens(&tokens,2,5).unwrap_err().message.contains("token count"));
+        assert!(validate_tokens(&tokens,3,4).unwrap_err().message.contains("token text"));
+        let mut oversized=Vec::new();
+        for _ in 0..17{oversized.push(token(Kind::String("x".repeat(MAX_STRING_BYTES))));}
+        oversized.push(token(Kind::Eof));
+        assert!(parse(oversized).unwrap_err().message.contains("token text"));
+        for name in ["","a.b","0name","é"]{
+            assert!(parse(vec![token(Kind::Ident(name.into())),token(Kind::Eof)]).unwrap_err().message.contains("invalid identifier"));
+        }
+        // Linked sources relocate spans into an aggregate source map. The
+        // per-unit limit applies to token content, not absolute offsets.
+        let mut shifted=crate::lexer::lex("print(1);").unwrap();
+        for t in &mut shifted{t.span.start+=2*crate::MAX_SOURCE_BYTES;t.span.end+=2*crate::MAX_SOURCE_BYTES;}
+        assert!(parse(shifted).is_ok());
     }
     #[test]fn raw_token_spans_must_be_monotone_and_nonoverlapping(){
         let mut tokens=crate::lexer::lex("print(1+2);").unwrap();

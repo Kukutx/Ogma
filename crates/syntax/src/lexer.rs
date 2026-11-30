@@ -10,6 +10,9 @@ pub enum Kind {
 #[derive(Debug, Clone)]
 pub struct Token { pub kind: Kind, pub span: Span }
 pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
+    if source.len()>crate::MAX_SOURCE_BYTES{
+        return Err(Diagnostic::new(Span{start:0,end:0},"source size limit exceeded"));
+    }
     let b = source.as_bytes();
     let mut i = 0;
     let mut tokens:Vec<Token> = Vec::new();
@@ -121,4 +124,14 @@ fn ends_statement(k:&Kind)->bool{
 }
 fn continues_statement(k:&Kind)->bool{
     matches!(k,Kind::Semi|Kind::RBrace|Kind::LBrace|Kind::Else|Kind::Comma|Kind::Colon|Kind::Assign|Kind::Arrow|Kind::FatArrow|Kind::Dot|Kind::Range|Kind::Plus|Kind::Minus|Kind::Star|Kind::Slash|Kind::Percent|Kind::Eq|Kind::Ne|Kind::Lt|Kind::Le|Kind::Gt|Kind::Ge|Kind::And|Kind::Or)
+}
+
+#[cfg(test)]
+mod input_limit_tests{
+    use super::*;
+    #[test]fn lexer_enforces_source_limit_before_scanning(){
+        let source=" ".repeat(crate::MAX_SOURCE_BYTES);
+        assert_eq!(lex(&source).unwrap().len(),1);
+        assert!(lex(&(source+" ")).unwrap_err().message.contains("source size limit"));
+    }
 }

@@ -4,7 +4,7 @@ pub use ogma_bytecode as bytecode;
 pub use ogma_compiler as compiler;
 pub use ogma_runtime as vm;
 pub use ogma_optimizer as optimizer;
-pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+pub use ogma_syntax::MAX_SOURCE_BYTES;
 pub fn compile(source: &str) -> Result<bytecode::Program, Diagnostic> {
     compile_with_limits(source,bytecode::VerifyLimits::default())
 }
