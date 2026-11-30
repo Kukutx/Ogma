@@ -853,3 +853,19 @@ fn compiler_shares_declared_host_signatures_across_calls_and_bodies(){
         assert_eq!(out,vec![Value::Int(1),Value::Int(2)]);
     }
 }
+
+#[test]
+fn sparse_ssa_constants_preserve_output_and_precise_runtime_faults(){
+    use ogma::{bytecode::VerifyLimits,optimizer::{self,SsaConstants},vm};
+    for src in [
+        "let mut x=7;let mut n=0;while n<4 {x=x;n=n+1;}print(x);print(n);",
+        "fn f(b:bool)->int {let mut x=0;if b {x=42;}else{x=42;}return x;}print(f(true));print(f(false));",
+        "let a=0;let b=1/a;print(b);",
+        "let a=9223372036854775807;let b=a+1;print(b);",
+    ]{
+        let p=ogma::compile_named("ssa.ogm",src).unwrap();
+        let q=optimizer::optimize(&p,&[&SsaConstants],VerifyLimits::default()).unwrap();
+        assert_eq!(p.instruction_count(),q.instruction_count());
+        assert_eq!(vm::execute(&p,1000).map(|r|r.output),vm::execute(&q,1000).map(|r|r.output),"{src}");
+    }
+}

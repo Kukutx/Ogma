@@ -9,7 +9,7 @@ pub(crate) const MAX_WORK:usize=8*1024*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Constant{Int(i64),Float(u64),Bool(bool),Char(char)}
 impl Constant{
-    fn of(value:&Value)->Option<Self>{
+    pub(crate) fn of(value:&Value)->Option<Self>{
         Some(match value{
             Value::Int(n)=>Self::Int(*n),Value::Float(n)=>Self::Float(n.to_bits()),
             Value::Bool(n)=>Self::Bool(*n),Value::Char(n)=>Self::Char(*n),
