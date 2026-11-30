@@ -6,6 +6,9 @@ const MAPPED_MAGIC:&[u8;8]=b"OGMBC\x05\x00\x00";
 const NESTED_MAGIC:&[u8;8]=b"OGMBC\x06\x00\x00";
 const NESTED_MAPPED_MAGIC:&[u8;8]=b"OGMBC\x07\x00\x00";
 const MAX_NAME:usize=4096;
+// Per-decode caches are bounded independently of the artifact instruction count.
+// Keys borrow the input, so distinct values do not require a second owned copy.
+const MAX_SHARED_CONSTANTS:usize=4096;
 fn err(message:&str)->Diagnostic {Diagnostic::new(Span{start:0,end:0},message)}
 fn u32_value(v:usize)->Result<u32,Diagnostic>{u32::try_from(v).map_err(|_|err("module field exceeds u32"))}
 fn put(out:&mut Vec<u8>,v:usize)->Result<(),Diagnostic>{out.extend_from_slice(&u32_value(v)?.to_le_bytes());Ok(())}
@@ -118,6 +121,9 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
     if !mapped&&!nested&&magic!=MAGIC{return Err(err("invalid module magic or version"));}
     let count=r.u32()?;
     if !(1..=4096).contains(&count){return Err(err("invalid body count"));}
+    use std::{collections::HashMap,sync::Arc};
+    let mut strings:HashMap<&str,Arc<str>>=HashMap::new();
+    let mut signatures:HashMap<&str,Arc<super::HostSignature>>=HashMap::new();
     let mut bodies=Vec::with_capacity(count);
     let mut total=0usize;
     let mut string_bytes=0usize;
@@ -142,17 +148,30 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
                 string_bytes=string_bytes.checked_add(len).ok_or_else(||err("string constant size overflow"))?;
                 if len>super::MAX_STRING_BYTES || string_bytes>8*1024*1024{return Err(err("string constant limit exceeded"));}
                 let s=std::str::from_utf8(r.take(len)?).map_err(|_|err("invalid UTF-8 string"))?;
-                Instruction::Push(Value::String(s.into()))
+                let value=if let Some(value)=strings.get(s){Arc::clone(value)}else{
+                    let value:Arc<str>=s.into();
+                    if strings.len()<MAX_SHARED_CONSTANTS{strings.insert(s,Arc::clone(&value));}
+                    value
+                };
+                Instruction::Push(Value::String(value))
             }else if tag==22{
                 let len=(payload as u32) as usize;let count=(payload>>32) as usize;
                 if len==0||len>256||count>128{return Err(err("invalid host signature size"));}
                 host_bytes=host_bytes.checked_add(len+count+1).filter(|n|*n<=8*1024*1024).ok_or_else(||err("host signature budget exceeded"))?;
-                let name=std::str::from_utf8(r.take(len)?).map_err(|_|err("invalid host name"))?.to_owned();
+                let name=std::str::from_utf8(r.take(len)?).map_err(|_|err("invalid host name"))?;
                 let params=r.take(count)?.iter().map(|t|decode_type(*t,nested)).collect::<Result<Vec<_>,_>>()?;
                 let result=decode_type(r.byte()?,nested)?;
-                let sig=super::HostSignature{name,params,result};
-                if !sig.valid(){return Err(err("invalid host signature"));}
-                Instruction::HostCall(std::sync::Arc::new(sig))
+                let sig=if let Some(sig)=signatures.get(name){
+                    if sig.params!=params||sig.result!=result{return Err(err("conflicting host signatures"));}
+                    Arc::clone(sig)
+                }else{
+                    let sig=super::HostSignature{name:name.to_owned(),params,result};
+                    if !sig.valid(){return Err(err("invalid host signature"));}
+                    let sig=Arc::new(sig);
+                    if signatures.len()<MAX_SHARED_CONSTANTS{signatures.insert(name,Arc::clone(&sig));}
+                    sig
+                };
+                Instruction::HostCall(sig)
             }else{decode_instruction(tag,payload,nested)?};
             code.push(Located{instruction,span:Span{start,end}});
         }
@@ -170,4 +189,45 @@ pub struct BinaryBackend;
 impl Backend for BinaryBackend{
     type Output=Vec<u8>;type Error=Diagnostic;
     fn emit(&self,program:&Program)->Result<Vec<u8>,Diagnostic>{encode(program)}
+}
+
+
+#[cfg(test)]
+mod shared_tests{
+    use super::*;
+    use std::sync::Arc;
+    #[test]fn repeated_strings_and_signatures_share_backing_across_bodies(){
+        let span=Span{start:0,end:0};
+        let loc=|instruction|Located{instruction,span};
+        let signature=||Arc::new(super::super::HostSignature{name:"echo".into(),params:vec![Type::String],result:Type::String});
+        let p=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:0,code:vec![
+                loc(Instruction::Push(Value::String("shared".into()))),loc(Instruction::HostCall(signature())),loc(Instruction::Pop),
+                loc(Instruction::Call(1)),loc(Instruction::Pop),loc(Instruction::Halt)]},
+            Body{name:"f".into(),params:vec![],result:Some(Type::String),slots:0,code:vec![
+                loc(Instruction::Push(Value::String("shared".into()))),loc(Instruction::HostCall(signature())),loc(Instruction::Return)]},
+        ],VerifyLimits::default()).unwrap();
+        let bytes=encode(&p).unwrap();let q=decode(&bytes,VerifyLimits::default()).unwrap();
+        let (Instruction::Push(Value::String(a)),Instruction::Push(Value::String(b)))=
+            (&q.bodies()[0].code[0].instruction,&q.bodies()[1].code[0].instruction)else{panic!("expected strings")};
+        let (Instruction::HostCall(x),Instruction::HostCall(y))=
+            (&q.bodies()[0].code[1].instruction,&q.bodies()[1].code[1].instruction)else{panic!("expected calls")};
+        assert!(Arc::ptr_eq(a,b));assert!(Arc::ptr_eq(x,y));
+        assert_eq!(encode(&q).unwrap(),bytes);
+        let mut bad=bytes;let at=bad.windows(4).rposition(|w|w==b"echo").unwrap();
+        bad[at+5]=1; // second result becomes int, conflicting with first
+        assert!(decode(&bad,VerifyLimits::default()).is_err());
+    }
+    #[test]fn cache_capacity_does_not_limit_valid_distinct_constants(){
+        let span=Span{start:0,end:0};
+        let mut code=Vec::new();
+        for n in 0..MAX_SHARED_CONSTANTS+2{
+            code.push(Located{instruction:Instruction::Push(Value::String(format!("value-{n}").into())),span});
+            code.push(Located{instruction:Instruction::Pop,span});
+        }
+        code.push(Located{instruction:Instruction::Halt,span});
+        let p=Program::new(code,0,VerifyLimits::default()).unwrap();
+        let bytes=encode(&p).unwrap();
+        assert_eq!(encode(&decode(&bytes,VerifyLimits::default()).unwrap()).unwrap(),bytes);
+    }
 }
