@@ -106,12 +106,12 @@ impl Graph{
         rpo.reverse();
         let mut rank=vec![usize::MAX;n];
         for (i,&id) in rpo.iter().enumerate(){rank[id]=i;}
-        let mut parent=vec![None;n];parent[0]=Some(0);
+        let mut parent:Vec<Option<usize>>=vec![None;n];parent[0]=Some(0);
         loop{
             let mut changed=false;
             for &id in rpo.iter().skip(1){
                 charge(&mut work)?;
-                let mut candidate=None;
+                let mut candidate:Option<usize>=None;
                 for &pred in &predecessors[id]{
                     charge(&mut work)?;
                     if parent[pred].is_none(){continue;}
