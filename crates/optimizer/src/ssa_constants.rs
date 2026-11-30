@@ -52,7 +52,6 @@ impl Equation{
 fn charge(work:&mut usize,n:usize)->Option<()>{*work=work.checked_sub(n)?;Some(())}
 fn replacements(program:&Program,id:usize,budget:usize)->Option<Vec<(usize,Constant)>>{
     let body=&program.bodies()[id];
-    if !body.code.iter().any(|loc|matches!(loc.instruction,Instruction::Load(_))){return Some(Vec::new());}
     let ssa=stack_ssa::build_with_budget(program,id,budget).ok()?;
     let mut work=budget;
     let offset=ssa.locals.versions.len();
@@ -146,9 +145,17 @@ pub struct SsaConstants;
 impl Pass for SsaConstants{
     fn name(&self)->&str{"ssa-constants"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
-        let mut remaining=MODULE_WORK;
+        transform_with_budget(program,limits,MODULE_WORK)
+    }
+}
+fn transform_with_budget(program:&Program,limits:VerifyLimits,mut remaining:usize)->Result<Program,Diagnostic>{
         let mut changes=Vec::with_capacity(program.bodies().len());
         for (id,body) in program.bodies().iter().enumerate(){
+            // Bodies without loads cannot benefit from this pass. Do not
+            // reserve analysis budget for them, leaving it for later bodies.
+            if remaining==0||body.slots==0||!body.code.iter().any(|loc|matches!(loc.instruction,Instruction::Load(_))){
+                changes.push(Vec::new());continue;
+            }
             // Reserve a deterministic bounded allowance per body. The SSA
             // construction and solver each consume at most this allowance.
             // No module-wide unbounded retry on complex CFGs.
@@ -163,7 +170,6 @@ impl Pass for SsaConstants{
             for (pc,v) in edits{body.code[pc].instruction=Instruction::Push(v.value());}
         }
         verify_like(bodies,limits,program)
-    }
 }
 #[cfg(test)]
 mod tests{
@@ -172,6 +178,21 @@ mod tests{
     use ogma_diagnostics::Span;
     fn program(code:Vec<Instruction>,slots:usize)->Program{
         Program::new(code.into_iter().map(|instruction|Located{instruction,span:Span{start:0,end:0}}).collect(),slots,VerifyLimits::default()).unwrap()
+    }
+    #[test]fn unoptimizable_entry_does_not_starve_later_function(){
+        use Instruction::*;
+        use ogma_bytecode::{Body,Type};
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let mut entry=Vec::new();
+        for _ in 0..100{entry.push(loc(Push(Value::Int(1))));entry.push(loc(Pop));}
+        entry.push(loc(Halt));
+        let p=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:0,code:entry},
+            Body{name:"f".into(),params:vec![],result:Some(Type::Int),slots:1,code:
+                vec![Push(Value::Int(42)),Store(0),Load(0),Return].into_iter().map(loc).collect()},
+        ],VerifyLimits::default()).unwrap();
+        let q=transform_with_budget(&p,VerifyLimits::default(),2048).unwrap();
+        assert!(matches!(q.bodies()[1].code[2].instruction,Push(Value::Int(42))));
     }
     #[test]fn stack_merges_propagate_exact_constants_into_local_versions(){
         use Instruction::*;

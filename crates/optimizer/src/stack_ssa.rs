@@ -2,7 +2,7 @@
 //! Local SSA versions remain a separate namespace, connected at loads/stores.
 //! This is an analysis representation, not an executable or lowering pass.
 use crate::local_ssa::{self,Access,AccessKind,LocalSsa};
-use ogma_bytecode::{cfg::Graph,types,Instruction,Program,Type};
+use ogma_bytecode::{types,Instruction,Program,Type};
 use ogma_diagnostics::{Diagnostic,Span};
 
 const MAX_WORK:usize=16*1024*1024;
@@ -62,8 +62,7 @@ pub fn build_with_budget(program:&Program,body_id:usize,budget:usize)->Result<St
     if body.code.len()>MAX_VALUES||body.slots>MAX_VALUES{return Err(error("stack SSA body limit exceeded"));}
     let mut work=budget.min(MAX_WORK);
     charge(&mut work,body.code.len())?;
-    let locals=local_ssa::build_with_budget(program,body_id,budget)?;
-    let graph=Graph::build(&body.code)?;
+    let (locals,graph)=local_ssa::build_with_graph(program,body_id,budget)?;
     let n=graph.blocks().len();charge(&mut work,n)?;
     let mut local_at=vec![None;body.code.len()];
     for access in &locals.accesses{charge(&mut work,1)?;local_at[access.pc]=Some(*access);}

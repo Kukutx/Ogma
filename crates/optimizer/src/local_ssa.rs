@@ -1,6 +1,6 @@
 //! Pruned SSA for verified local slots, leaving the operand stack and
 //! executable bytecode unchanged. All indices refer to the original body.
-use ogma_bytecode::{Instruction,Program,Type};
+use ogma_bytecode::{cfg::Graph,Instruction,Program,Type};
 use ogma_diagnostics::{Diagnostic,Span};
 
 const MAX_WORK:usize=16*1024*1024;
@@ -53,10 +53,21 @@ pub fn build(program:&Program,body_id:usize)->Result<LocalSsa,Diagnostic>{
 /// The budget caps local analysis and renaming; dominance and frontier
 /// computation each have their own ceiling no larger than this budget.
 pub fn build_with_budget(program:&Program,body_id:usize,budget:usize)->Result<LocalSsa,Diagnostic>{
+    build_with_graph(program,body_id,budget).map(|(ssa,_)|ssa)
+}
+/// The combined stack/local builder consumes the same block numbering and
+/// graph, rather than constructing a second graph from identical bytecode.
+pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Result<(LocalSsa,Graph),Diagnostic>{
     let body=program.bodies().get(body_id).ok_or_else(||error("invalid local SSA body"))?;
     if body.slots>MAX_ITEMS||body.code.len()>MAX_ITEMS{return Err(error("local SSA body limit exceeded"));}
     let mut work=budget.min(MAX_WORK);
     charge(&mut work,body.slots.checked_add(body.code.len()).ok_or_else(||error("local SSA size overflow"))?)?;
+    // A verified body with no local slots has no local definitions, uses
+    // or phi nodes. Do not spend liveness/dominance budgets on empty facts.
+    if body.slots==0{
+        let graph=Graph::build(&body.code)?;
+        return Ok((LocalSsa{versions:Vec::new(),phis:Vec::new(),accesses:Vec::new()},graph));
+    }
     let (graph,live)=crate::liveness::analyze(body,&mut work).ok_or_else(||error("local SSA liveness limit exceeded"))?;
     let (dom,frontiers)=graph.dominance_and_frontiers(budget)?;
     let blocks=graph.blocks();let n=blocks.len();
@@ -173,13 +184,21 @@ pub fn build_with_budget(program:&Program,body_id:usize,budget:usize)->Result<Lo
         phi.incoming.sort_unstable_by_key(|i|i.predecessor);
         result.push(phi);
     }
-    Ok(LocalSsa{versions,phis:result,accesses:accesses.into_iter().flatten().collect()})
+    Ok((LocalSsa{versions,phis:result,accesses:accesses.into_iter().flatten().collect()},graph))
 }
 #[cfg(test)]
 mod tests{
     use super::*;
     use ogma_bytecode::{Body,Located,Value,VerifyLimits,Op};
     fn code(ops:Vec<Instruction>)->Vec<Located>{ops.into_iter().map(|instruction|Located{instruction,span:Span{start:0,end:0}}).collect()}
+    #[test]fn slotless_bodies_do_not_spend_dominance_or_liveness_budget(){
+        use Instruction::*;
+        let p=Program::new(code(vec![Jump(1),Jump(2),Halt]),0,VerifyLimits::default()).unwrap();
+        let (ssa,graph)=build_with_graph(&p,0,3).unwrap();
+        assert!(ssa.versions.is_empty()&&ssa.phis.is_empty()&&ssa.accesses.is_empty());
+        assert_eq!(graph.blocks().len(),3);
+        assert!(build_with_budget(&p,0,2).is_err());
+    }
     #[test]fn diamond_merges_live_locals_but_not_dead_definitions(){
         use Instruction::*;
         let p=Program::new(code(vec![
