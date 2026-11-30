@@ -24,7 +24,7 @@ impl ogma::modules::ModuleResolver for DirectoryResolver{
 }
 fn entry()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().skip(1).collect();
-    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|build-compact|exec|exec-isolated|exec-limited> <file|-> [fuel|output|timeout-ms]; ogma link <entry> <output> [--library NAME FILE] [--bind IMPORT NAME FUNCTION]")?.as_str();
+    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|build-compact|exec|exec-isolated|exec-limited> <file|-> [fuel|output|timeout-ms]; ogma link <entry> <output> [--library NAME FILE] [--bind IMPORT NAME FUNCTION | --bind-from FROM IMPORT NAME FUNCTION]")?.as_str();
     if command=="link"{return linking::run(&args[1..]);}
     let path=args.get(1).ok_or("missing input path")?;
     if args.len()>3{return Err("unexpected argument".into());}

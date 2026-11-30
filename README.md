@@ -82,3 +82,5 @@ On Linux, `ogma exec-limited program.ogmb 5000` additionally enforces OS address
 Independent artifacts can be linked with `ogma link main.ogmb linked.ogmb --library math math.ogmb --bind twice math twice`. Bindings are explicit and type-checked; library entry code is not executed. Build/link publish completed files without overwriting existing destinations (requires hard-link support on the output filesystem).
 
 Use `ogma build-compact main.ogm main.ogmb` to explicitly enable the compact optimization pipeline (dead stores, pure discarded operations, typed local-slot packing). Default `build-opt` behavior is unchanged.
+
+Static linking also accepts `--bind-from @entry IMPORT LIBRARY FUNCTION` or `--bind-from IMPORTER IMPORT LIBRARY FUNCTION` to bind a dependency only in one input artifact. Do not mix this with global `--bind` in the same link invocation.

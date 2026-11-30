@@ -26,3 +26,38 @@ fn cli_links_independent_artifacts_and_never_replaces_existing_outputs(){
     assert_eq!(fs::read_to_string(p[0]).unwrap(),"extern fn twice(n:int)->int; print(twice(21));");
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(),5);
 }
+
+#[test]
+fn cli_scoped_link_resolves_distinct_imports_without_global_fallback(){
+    let dir=Directory(std::env::temp_dir().join(format!("ogma-link-scoped-{}",std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let sources=[
+        ("main","extern fn value(n:int)->int; extern fn from_lib(b:bool)->int; print(value(20)); print(from_lib(true));"),
+        ("lib","extern fn value(b:bool)->int; fn from_lib(b:bool)->int = value(b);"),
+        ("ints","fn f(n:int)->int = n+1;"),
+        ("bools","fn f(b:bool)->int {if b {return 42;} return 0;}"),
+    ];
+    let mut artifacts=Vec::new();
+    for (name,source) in sources{
+        let input=dir.0.join(format!("{name}.ogm"));
+        let output=dir.0.join(format!("{name}.ogmb"));
+        fs::write(&input,source).unwrap();
+        let r=command(&["build",input.to_str().unwrap(),output.to_str().unwrap()]);
+        assert!(r.status.success(),"{:?}",r);
+        artifacts.push(output);
+    }
+    let paths:Vec<_>=artifacts.iter().map(|p|p.to_str().unwrap()).collect();
+    let out=dir.0.join("linked.ogmb");
+    let out=out.to_str().unwrap();
+    let args=["link",paths[0],out,"--library","lib",paths[1],"--library","ints",paths[2],"--library","bools",paths[3],
+        "--bind-from","@entry","value","ints","f","--bind-from","@entry","from_lib","lib","from_lib",
+        "--bind-from","lib","value","bools","f"];
+    let result=command(&args);assert!(result.status.success(),"{:?}",result);
+    let output=command(&["exec",out]);assert!(output.status.success(),"{:?}",output);
+    assert_eq!(String::from_utf8(output.stdout).unwrap().lines().collect::<Vec<_>>(),["21","42"]);
+    let bad=dir.0.join("bad.ogmb");let mut mixed=args.to_vec();mixed[2]=bad.to_str().unwrap();
+    mixed.extend(["--bind","value","ints","f"]);
+    assert!(!command(&mixed).status.success());assert!(!bad.exists());
+    let mut unknown=args;unknown[2]=bad.to_str().unwrap();unknown[13]="missing";
+    assert!(!command(&unknown).status.success());assert!(!bad.exists());
+}

@@ -1,5 +1,5 @@
 //! Command-line adapter for explicit static bytecode linking.
-use ogma::bytecode::{codec,link::{self,Library,Binding},Program,VerifyLimits};
+use ogma::bytecode::{codec,link::{self,Library,Binding,Importer,ScopedBinding},Program,VerifyLimits};
 use std::collections::{BTreeMap,BTreeSet};
 type Error=Box<dyn std::error::Error>;
 const MAX_INPUT:usize=64*1024*1024;
@@ -10,8 +10,8 @@ fn load(path:&str,remaining:&mut usize)->Result<Program,Error>{
     Ok(codec::decode(&bytes,VerifyLimits::default())?)
 }
 pub fn run(args:&[String])->Result<(),Error>{
-    if args.len()<2{return Err("usage: ogma link ENTRY OUTPUT [--library NAME FILE] [--bind IMPORT NAME FUNCTION]".into());}
-    let mut specs=Vec::new();let mut binds=Vec::new();let mut names=BTreeSet::new();
+    if args.len()<2{return Err("usage: ogma link ENTRY OUTPUT [--library NAME FILE] [--bind IMPORT NAME FUNCTION | --bind-from FROM IMPORT NAME FUNCTION]".into());}
+    let mut specs=Vec::new();let mut binds=Vec::new();let mut scoped=Vec::new();let mut names=BTreeSet::new();
     let mut i=2;
     while i<args.len(){
         match args[i].as_str(){
@@ -26,9 +26,14 @@ pub fn run(args:&[String])->Result<(),Error>{
                 if binds.len()>=4096{return Err("binding count exceeded".into());}
                 binds.push((args[i+1].as_str(),args[i+2].as_str(),args[i+3].as_str()));i+=4;
             }
+            "--bind-from" if i+4<args.len()=>{
+                if scoped.len()>=4096{return Err("binding count exceeded".into());}
+                scoped.push((args[i+1].as_str(),args[i+2].as_str(),args[i+3].as_str(),args[i+4].as_str()));i+=5;
+            }
             _=>return Err("invalid or incomplete link option".into()),
         }
     }
+    if !binds.is_empty()&&!scoped.is_empty(){return Err("cannot mix global and scoped bindings".into());}
     let mut remaining=MAX_INPUT;
     let entry=load(&args[0],&mut remaining)?;
     let mut modules=Vec::with_capacity(specs.len());
@@ -38,15 +43,32 @@ pub fn run(args:&[String])->Result<(),Error>{
         modules.push((name,load(path,&mut remaining)?));
     }
     let libraries:Vec<_>=modules.iter().map(|(name,program)|Library{namespace:name,program}).collect();
-    let mut bindings=Vec::with_capacity(binds.len());
-    for (import,name,function) in binds{
+    let resolve=|name:&str,function:&str|->Result<(usize,usize),Error>{
         let library=*indices.get(name).ok_or("unknown binding library")?;
         let mut candidates=modules[library].1.bodies().iter().enumerate().skip(1).filter(|(_,body)|body.name==function);
         let (id,_)=candidates.next().ok_or("unknown binding function")?;
         if candidates.next().is_some(){return Err("ambiguous binding function".into());}
-        bindings.push(Binding{import,library,function:id});
-    }
-    let result=link::link(&entry,&libraries,&bindings,VerifyLimits::default())?;
+        Ok((library,id))
+    };
+    let limits=VerifyLimits::default();
+    let result=if scoped.is_empty(){
+        let mut bindings=Vec::with_capacity(binds.len());
+        for (import,name,function) in binds{
+            let (library,id)=resolve(name,function)?;
+            bindings.push(Binding{import,library,function:id});
+        }
+        link::link(&entry,&libraries,&bindings,limits)?
+    }else{
+        let mut bindings=Vec::with_capacity(scoped.len());
+        for (from,import,name,function) in scoped{
+            let importer=if from=="@entry"{Importer::Entry}else{
+                Importer::Library(*indices.get(from).ok_or("unknown binding importer")?)
+            };
+            let (library,id)=resolve(name,function)?;
+            bindings.push(ScopedBinding{importer,binding:Binding{import,library,function:id}});
+        }
+        link::link_scoped(&entry,&libraries,&bindings,limits)?
+    };
     let artifact=codec::encode(&result)?;
     crate::publish::new_file(std::path::Path::new(&args[1]),&artifact)?;
     Ok(())
