@@ -23,16 +23,31 @@ impl<'a> Registry<'a>{
     /// Validate every structural host dependency before execution. This
     /// does not call callbacks and does not grant any new capability.
     pub fn validate(&self,program:&Program,roots:&[usize])->Result<(),Diagnostic>{
-        let required=link::dependencies(program,roots)?;
+        let mut work=128*1024*1024;
+        self.validate_with_remaining(program,roots,&mut work)
+    }
+    /// Share capability admission with other verification operations.
+    /// No host callback is invoked even when admission fails.
+    pub fn validate_with_remaining(&self,program:&Program,roots:&[usize],work:&mut usize)->Result<(),Diagnostic>{
+        let required=link::dependencies_with_remaining(program,roots,work)?;
+        let exhausted=||Diagnostic::new(Span{start:0,end:0},"host validation work limit exceeded");
         for sig in &required.hosts{
+            *work=work.checked_sub(sig.name.len()+sig.params.len()+1).ok_or_else(exhausted)?;
             let reason=match self.entries.get(&sig.name){
                 None=>"host capability not registered",
                 Some((expected,_)) if expected!=sig.as_ref()=>"host signature mismatch",
                 _=>continue,
             };
-            let span=required.bodies.iter().find_map(|&id|program.bodies()[id].code.iter().find_map(|loc|{
-                if matches!(&loc.instruction,Instruction::HostCall(s) if s.name==sig.name){Some(loc.span)}else{None}
-            })).unwrap_or(Span{start:0,end:0});
+            // Diagnose the first missing/mismatched capability in sorted
+            // order without an uncharged rescan of retained instructions.
+            let mut span=Span{start:0,end:0};
+            for &id in &required.bodies{
+                let code=&program.bodies()[id].code;
+                *work=work.checked_sub(code.len()).ok_or_else(exhausted)?;
+                if let Some(loc)=code.iter().find(|loc|matches!(&loc.instruction,Instruction::HostCall(s) if s.name==sig.name)){
+                    span=loc.span;break;
+                }
+            }
             let diagnostic=Diagnostic::new(span,format!("{reason}: {}",sig.name));
             return Err(match program.source_map(){Some(map)=>map.annotate(diagnostic),None=>diagnostic});
         }
@@ -88,6 +103,27 @@ pub(crate) fn cost(value:&Value)->Result<(usize,usize),&'static str>{
 mod tests{
     use super::*;
     use ogma_bytecode::Type;
+    #[test]fn registry_validation_charges_dependency_and_signature_work_without_callbacks(){
+        use ogma_bytecode::{Located,VerifyLimits};
+        let sig=HostSignature{name:"produce".into(),params:vec![],result:Type::Int};
+        let p=Program::new(vec![Instruction::HostCall(std::sync::Arc::new(sig.clone())),Instruction::Pop,Instruction::Halt]
+            .into_iter().map(|instruction|Located{instruction,span:Span{start:1,end:2}}).collect(),0,VerifyLimits::default()).unwrap();
+        let mut registry=Registry::new();
+        registry.register(sig,|_|panic!("validation must not call host")).unwrap();
+        let mut work=1024;
+        registry.validate_with_remaining(&p,&[0],&mut work).unwrap();
+        let cost=1024-work;
+        let mut exact=cost;
+        registry.validate_with_remaining(&p,&[0],&mut exact).unwrap();assert_eq!(exact,0);
+        let mut short=cost-1;
+        assert!(registry.validate_with_remaining(&p,&[0],&mut short).unwrap_err().message.contains("host validation work"));
+        let missing=Registry::new();
+        let mut short=cost;
+        assert!(missing.validate_with_remaining(&p,&[0],&mut short).unwrap_err().message.contains("host validation work"));
+        let mut enough=cost+3;
+        let e=missing.validate_with_remaining(&p,&[0],&mut enough).unwrap_err();
+        assert!(e.message.contains("host capability not registered"));assert_eq!(e.span,Span{start:1,end:2});
+    }
     #[test]fn registry_checks_direct_arguments_before_invoking_callback(){
         let sig=HostSignature{name:"identity".into(),params:vec![Type::Float],result:Type::Float};
         let mut calls=0;

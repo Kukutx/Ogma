@@ -209,16 +209,38 @@ impl BodyDependencies{
 /// Body zero is always retained; additional roots preserve independently
 /// callable functions. No call graph recursion on the host stack.
 pub fn reachability(program:&Program,roots:&[usize])->Result<Reachability,Diagnostic>{
-    closure(program,roots,true)
+    let mut work=MAX_LINK_WORK;
+    reachability_with_remaining(program,roots,&mut work)
+}
+/// Budgeted variant of reachability.
+pub fn reachability_with_remaining(program:&Program,roots:&[usize],remaining:&mut usize)->Result<Reachability,Diagnostic>{
+    closure_with_remaining(program,roots,true,remaining)
 }
 /// Analyze exactly the supplied roots, without implicitly adding module
 /// entry. Used for direct invocation capability checks. Like reachability,
 /// includes structural references in dead blocks of retained bodies.
 pub fn dependencies(program:&Program,roots:&[usize])->Result<Reachability,Diagnostic>{
-    closure(program,roots,false)
+    let mut work=MAX_LINK_WORK;
+    dependencies_with_remaining(program,roots,&mut work)
 }
-fn closure(program:&Program,roots:&[usize],entry:bool)->Result<Reachability,Diagnostic>{
+/// Charge deterministic logical work, even when a previous query has
+/// populated the shared lazy dependency cache.
+pub fn dependencies_with_remaining(program:&Program,roots:&[usize],remaining:&mut usize)->Result<Reachability,Diagnostic>{
+    closure_with_remaining(program,roots,false,remaining)
+}
+fn closure_with_remaining(program:&Program,roots:&[usize],entry:bool,remaining:&mut usize)->Result<Reachability,Diagnostic>{
+    let allowance=(*remaining).min(MAX_LINK_WORK);
+    let mut work=allowance;
+    let result=closure(program,roots,entry,&mut work);
+    *remaining-=allowance-work;
+    result
+}
+fn closure(program:&Program,roots:&[usize],entry:bool,work:&mut usize)->Result<Reachability,Diagnostic>{
     if roots.len()>4096{return Err(error("retained root count exceeded"));}
+    charge(work,roots.len()+usize::from(entry))?;
+    if roots.iter().any(|&id|id>=program.bodies().len()){return Err(error("invalid retained function"));}
+    // Admit the seen table, lazy cache index and result enumeration.
+    charge(work,program.bodies().len()*3)?;
     let mut seen=vec![false;program.bodies().len()];
     let mut pending=Vec::new();
     // Mark on insertion, not removal, so repeated edges never grow the queue
@@ -229,11 +251,18 @@ fn closure(program:&Program,roots:&[usize],entry:bool)->Result<Reachability,Diag
     }
     let mut hosts=BTreeMap::new();
     while let Some(id)=pending.pop(){
+        // Charge before lazy cache construction, equally for warm and
+        // cold queries. Do not rescan instructions on warm queries.
+        charge(work,program.bodies()[id].code.len())?;
         let dependencies=program.body_dependencies(id);
+        charge(work,dependencies.calls.len()+dependencies.hosts.len())?;
         for &target in &dependencies.calls{
             if !seen[target]{seen[target]=true;pending.push(target);}
         }
-        for sig in &dependencies.hosts{hosts.entry(sig.name.as_str()).or_insert_with(||sig.clone());}
+        for sig in &dependencies.hosts{
+            charge(work,sig.name.len()+sig.params.len()+1)?;
+            hosts.entry(sig.name.as_str()).or_insert_with(||sig.clone());
+        }
     }
     Ok(Reachability{bodies:seen.iter().enumerate().filter_map(|(i,b)|b.then_some(i)).collect(),
         hosts:hosts.into_values().collect()})
@@ -242,7 +271,20 @@ fn closure(program:&Program,roots:&[usize],entry:bool)->Result<Reachability,Diag
 /// remap is indexed by original body ID; None means removed. The caller
 /// must update any saved direct-invocation IDs. Source maps are preserved.
 pub fn retain(program:&Program,roots:&[usize],limits:VerifyLimits)->Result<(Program,Vec<Option<usize>>),Diagnostic>{
-    let analysis=reachability(program,roots)?;
+    let mut work=MAX_LINK_WORK;
+    retain_with_remaining(program,roots,limits,&mut work)
+}
+/// Retain and reverify bodies using one caller-owned work allowance.
+pub fn retain_with_remaining(program:&Program,roots:&[usize],limits:VerifyLimits,remaining:&mut usize)->Result<(Program,Vec<Option<usize>>),Diagnostic>{
+    let allowance=(*remaining).min(MAX_LINK_WORK);
+    let mut work=allowance;
+    let result=retain_impl(program,roots,limits,&mut work);
+    *remaining-=allowance-work;
+    result
+}
+fn retain_impl(program:&Program,roots:&[usize],limits:VerifyLimits,work:&mut usize)->Result<(Program,Vec<Option<usize>>),Diagnostic>{
+    let analysis=closure(program,roots,true,work)?;
+    charge(work,program.bodies().len())?;
     let mut remap=vec![None;program.bodies().len()];
     for (new,&old) in analysis.bodies.iter().enumerate(){remap[old]=Some(new);}
     if analysis.bodies.len()==program.bodies().len(){
@@ -256,6 +298,8 @@ pub fn retain(program:&Program,roots:&[usize],limits:VerifyLimits)->Result<(Prog
             .ok_or_else(||error("retained instruction limit exceeded"))?;
         if body.slots>limits.slots{return Err(error("retained slot limit exceeded"));}
     }
+    charge(work,analysis.bodies.len())?;
+    charge(work,count.checked_mul(2).ok_or_else(||error("link work limit exceeded"))?)?;
     let mut bodies=Vec::with_capacity(analysis.bodies.len());
     for id in analysis.bodies{
         let mut body=program.bodies()[id].clone();
@@ -266,8 +310,8 @@ pub fn retain(program:&Program,roots:&[usize],limits:VerifyLimits)->Result<(Prog
         }
         bodies.push(body);
     }
-    let result=Program::module(bodies,limits)?;
-    let result=match program.source_map(){Some(map)=>result.with_source_map(map.clone())?,None=>result};
+    let result=Program::module_with_remaining(bodies,limits,work)?;
+    let result=match program.source_map(){Some(map)=>result.with_source_map_with_remaining(map.clone(),work)?,None=>result};
     Ok((result,remap))
 }
 
@@ -349,6 +393,35 @@ mod dependency_cache_tests{
         let mut bodies=lib.bodies().to_vec();bodies[1].name="x".repeat(4096);
         let long=Program::module(bodies,limits).unwrap();
         assert!(link(&entry,&[Library{namespace:"lib",program:&long}],&[],limits).unwrap_err().message.contains("linked body name limit"));
+    }
+    #[test]fn dependency_and_retention_budgets_are_cache_independent(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let limits=VerifyLimits::default();
+        let p=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:0,code:vec![loc(Instruction::Call(1)),loc(Instruction::Pop),loc(Instruction::Halt)]},
+            Body{name:"used".into(),params:vec![],result:Some(Type::Int),slots:0,code:vec![loc(Instruction::Push(Value::Int(7))),loc(Instruction::Return)]},
+            Body{name:"unused".into(),params:vec![],result:Some(Type::Int),slots:0,code:vec![loc(Instruction::Push(Value::Int(9))),loc(Instruction::Return)]},
+        ],limits).unwrap();
+        let mut short=1+3*3+2;
+        assert!(reachability_with_remaining(&p,&[],&mut short).is_err());
+        assert!(p.dependencies.get().is_none());
+        let mut work=1024;
+        assert_eq!(reachability_with_remaining(&p,&[],&mut work).unwrap().bodies,[0,1]);
+        let cost=1024-work;
+        let mut exact=cost*2;
+        for _ in 0..2{assert!(reachability_with_remaining(&p,&[],&mut exact).is_ok());}
+        assert_eq!(exact,0);
+        let mut short=cost-1;
+        assert!(reachability_with_remaining(&p,&[],&mut short).is_err());
+        let mut work=1024;
+        let (q,remap)=retain_with_remaining(&p,&[],limits,&mut work).unwrap();
+        assert_eq!(remap,[Some(0),Some(1),None]);assert_eq!(q.bodies().len(),2);
+        let cost=1024-work;
+        let mut exact=cost;
+        assert!(retain_with_remaining(&p,&[],limits,&mut exact).is_ok());assert_eq!(exact,0);
+        let mut short=cost-1;
+        assert!(retain_with_remaining(&p,&[],limits,&mut short).is_err());
+        assert_eq!(p.bodies().len(),3);
     }
     #[test]fn dependency_cache_is_lazy_shared_and_uses_unique_structural_edges(){
         let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
