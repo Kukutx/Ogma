@@ -1,6 +1,6 @@
 //! Static linking of independently verified bytecode modules.
 //! Host calls become internal calls only through explicit exact-type bindings.
-use crate::{Body,Instruction,Program,VerifyLimits};
+use crate::{Body,Instruction,Program,VerifyLimits,Value,MAX_MODULE_STRING_BYTES,MAX_MODULE_HOST_BYTES};
 use ogma_diagnostics::{Diagnostic,Span,source_map::SourceMap};
 use std::collections::{BTreeMap,BTreeSet};
 pub struct Library<'a>{pub namespace:&'a str,pub program:&'a Program}
@@ -62,40 +62,78 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
     }
     let mut used=vec![false;import_count];
     let mut map=SourceMap::default();
-    let mut bodies=Vec::with_capacity(count);
-    let mut append=|program:&Program,namespace:&str,base:usize,skip:usize,importer:Importer|->Result<(),Diagnostic>{
+    // Plan the entire retained module before cloning any instruction
+    // vectors. Bound imports become internal calls and consume no host
+    // metadata in the output; skipped library entries consume neither.
+    let mut planned=Vec::with_capacity(count);
+    let mut strings=0usize;
+    let mut hosts=0usize;
+    let mut host_names=BTreeMap::new();
+    let inputs=std::iter::once((entry,"",0,0,Importer::Entry))
+        .chain(libraries.iter().enumerate().map(|(i,lib)|(lib.program,lib.namespace,bases[i],1,Importer::Library(i))));
+    for (program,namespace,base,skip,importer) in inputs{
         let scope=if scoped{Scope::Local(importer)}else{Scope::Global};
         let offset=match program.source_map(){Some(source)=>map.append_map(source)?,None=>0};
         for original in program.bodies().iter().skip(skip){
-            let mut body:Body=original.clone();
-            if !namespace.is_empty(){body.name=format!("{namespace}.{}",body.name);}
-            if !names.insert(body.name.clone()){return Err(error("duplicate linked body name"));}
-            if body.slots>limits.slots{return Err(error("linked slot limit exceeded"));}
-            for loc in &mut body.code{
-                loc.span.start=loc.span.start.checked_add(offset).ok_or_else(||error("linked source offset overflow"))?;
-                loc.span.end=loc.span.end.checked_add(offset).ok_or_else(||error("linked source offset overflow"))?;
+            let name=if namespace.is_empty(){original.name.clone()}else{format!("{namespace}.{}",original.name)};
+            if name.len()>4096{return Err(error("linked body name limit exceeded"));}
+            if !names.insert(name.clone()){return Err(error("duplicate linked body name"));}
+            if original.slots>limits.slots{return Err(error("linked slot limit exceeded"));}
+            for loc in &original.code{
+                let span=Span{
+                    start:loc.span.start.checked_add(offset).ok_or_else(||error("linked source offset overflow"))?,
+                    end:loc.span.end.checked_add(offset).filter(|n|*n<=u32::MAX as usize).ok_or_else(||error("linked source offset overflow"))?,
+                };
+                let at=|message:&str|{
+                    let e=Diagnostic::new(span,message);
+                    if mapped{map.annotate(e)}else{e}
+                };
                 match &loc.instruction{
-                    Instruction::Call(id)=>loc.instruction=Instruction::Call(base+*id),
+                    Instruction::Push(Value::String(value))=>{
+                        strings=strings.checked_add(value.len()).filter(|n|*n<=MAX_MODULE_STRING_BYTES)
+                            .ok_or_else(||at("string constant limit exceeded"))?;
+                    }
                     Instruction::HostCall(sig)=>{
-                        if let Some((id,target,index))=imports.get(&scope).and_then(|names|names.get(sig.name.as_str())){
+                        if let Some((_,target,index))=imports.get(&scope).and_then(|names|names.get(sig.name.as_str())){
                             if sig.params!=target.params||Some(sig.result)!=target.result{
-                                let e=Diagnostic::new(loc.span,"linked import signature mismatch");
-                                return Err(if mapped{map.annotate(e)}else{e});
+                                return Err(at("linked import signature mismatch"));
                             }
                             used[*index]=true;
-                            loc.instruction=Instruction::Call(*id);
+                        }else{
+                            hosts=hosts.checked_add(sig.name.len()+sig.params.len()+1).filter(|n|*n<=MAX_MODULE_HOST_BYTES)
+                                .ok_or_else(||at("host signature budget exceeded"))?;
+                            if let Some(old)=host_names.insert(sig.name.as_str(),sig.as_ref()){
+                                if old!=sig.as_ref(){return Err(at("conflicting host signatures"));}
+                            }
                         }
                     }
                     _=>{}
                 }
             }
-            bodies.push(body);
+            planned.push((original,name,offset,base,scope));
         }
-        Ok(())
-    };
-    append(entry,"",0,0,Importer::Entry)?;
-    for (i,lib) in libraries.iter().enumerate(){append(lib.program,lib.namespace,bases[i],1,Importer::Library(i))?;}
+    }
     if used.contains(&false){return Err(error("unused import binding"));}
+    let mut bodies=Vec::with_capacity(count);
+    for (original,name,offset,base,scope) in planned{
+        let mut body=original.clone();
+        body.name=name;
+        for loc in &mut body.code{
+            // The complete plan already validated every relocated span
+            // and resolved binding against immutable input programs.
+            loc.span.start+=offset;loc.span.end+=offset;
+            match &loc.instruction{
+                Instruction::Call(id)=>loc.instruction=Instruction::Call(base+*id),
+                Instruction::HostCall(sig)=>{
+                    if let Some((id,_,_))=imports.get(&scope).and_then(|names|names.get(sig.name.as_str())){
+                        loc.instruction=Instruction::Call(*id);
+                    }
+                }
+                _=>{}
+            }
+        }
+        bodies.push(body);
+    }
     let program=Program::module(bodies,limits).map_err(|e|if mapped{map.annotate(e)}else{e})?;
     if mapped{program.with_source_map(map)}else{Ok(program)}
 }
@@ -200,6 +238,33 @@ mod dependency_cache_tests{
     use super::*;
     use crate::{Located,Type,Value,HostSignature};
     use std::sync::Arc;
+    #[test]fn link_preflight_counts_only_retained_data_and_rejects_expanded_names(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let limits=VerifyLimits::default();
+        let value=Value::String("x".repeat(crate::MAX_STRING_BYTES).into());
+        let mut code=Vec::new();
+        for _ in 0..MAX_MODULE_STRING_BYTES/crate::MAX_STRING_BYTES{
+            code.push(loc(Instruction::Push(value.clone())));
+            code.push(loc(Instruction::Pop));
+        }
+        code.push(loc(Instruction::Halt));
+        let entry=Program::new(code,0,limits).unwrap();
+        let lib=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:0,code:vec![
+                loc(Instruction::Push(value.clone())),loc(Instruction::Pop),loc(Instruction::Halt)]},
+            Body{name:"f".into(),params:vec![],result:Some(Type::Int),slots:0,code:vec![
+                loc(Instruction::Push(Value::Int(7))),loc(Instruction::Return)]},
+        ],limits).unwrap();
+        assert!(link(&entry,&[Library{namespace:"lib",program:&lib}],&[],limits).is_ok());
+        let mut bodies=lib.bodies().to_vec();
+        bodies[1].code.insert(0,loc(Instruction::Push(value)));
+        bodies[1].code.insert(1,loc(Instruction::Pop));
+        let extra=Program::module(bodies,limits).unwrap();
+        assert!(link(&entry,&[Library{namespace:"lib",program:&extra}],&[],limits).unwrap_err().message.contains("string constant limit"));
+        let mut bodies=lib.bodies().to_vec();bodies[1].name="x".repeat(4096);
+        let long=Program::module(bodies,limits).unwrap();
+        assert!(link(&entry,&[Library{namespace:"lib",program:&long}],&[],limits).unwrap_err().message.contains("linked body name limit"));
+    }
     #[test]fn dependency_cache_is_lazy_shared_and_uses_unique_structural_edges(){
         let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
         let sig=Arc::new(HostSignature{name:"external".into(),params:vec![],result:Type::Int});
