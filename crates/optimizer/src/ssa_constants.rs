@@ -78,7 +78,11 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
     let stack_id=|id:usize|offset+id;
     let mut eqs:Vec<_>=(0..count).map(|_|Equation::Seed(Fact::Varying)).collect();
     // Allocate all stack-argument equations before recording backedges.
-    let mut block_at=vec![None;body.code.len()];
+    // Indexed by original block ID, not instruction PC. Dead trailing
+    // blocks cannot enlarge this table, and remaining work is preflighted.
+    let block_count=ssa.blocks.last()?.id.checked_add(1)?;
+    charge(&mut work,block_count)?;
+    let mut block_at=vec![None;block_count];
     for (i,b) in ssa.blocks.iter().enumerate(){
         charge(&mut work,b.arguments.len().checked_add(1)?)?;
         block_at[b.id]=Some(i);
@@ -165,7 +169,10 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
     let facts=solve(&mut eqs,&mut work)?;
     // In a verified reachable graph, every real definition has an initial
     // source. If anything remains unresolved, do not trust partial facts.
-    if !conditional&&facts.contains(&Fact::Pending){return None;}
+    if !conditional{
+        charge(&mut work,facts.len())?;
+        if facts.contains(&Fact::Pending){return None;}
+    }
     let mut changes=Vec::new();
     for (i,block) in ssa.blocks.iter().enumerate(){
         charge(&mut work,1)?;
@@ -197,6 +204,7 @@ fn replacements_mode(program:&Program,id:usize,budget:usize,conditional:bool)->O
 // at a join with thousands of predecessors.
 fn solve(eqs:&mut[Equation],work:&mut usize)->Option<Vec<Fact>>{
     let count=eqs.len();
+    charge(work,count)?;
     let mut users=vec![Vec::<usize>::new();count];
     let mut edges=0usize;
     for (node,equation) in eqs.iter().enumerate(){
@@ -205,6 +213,7 @@ fn solve(eqs:&mut[Equation],work:&mut usize)->Option<Vec<Fact>>{
         charge(work,inputs.len().checked_add(1)?)?;
         for &input in inputs{users[input].push(node);}
     }
+    charge(work,count.checked_mul(2)?)?;
     let mut facts=vec![Fact::Pending;count];
     let mut pending:Vec<_>=(0..count).rev().collect();
     let mut queued=vec![true;count];
@@ -259,18 +268,31 @@ fn transform_with_budget(program:&Program,limits:VerifyLimits,remaining:usize)->
 }
 fn transform_mode(program:&Program,limits:VerifyLimits,mut remaining:usize,conditional:bool)->Result<Program,Diagnostic>{
         let mut changes=Vec::with_capacity(program.bodies().len());
+        let mut materialization_reserved=false;
         for (id,body) in program.bodies().iter().enumerate(){
-            // Bodies without loads cannot benefit from this pass. Do not
-            // reserve analysis budget for them, leaving it for later bodies.
-            if remaining==0||body.slots==0||!body.code.iter().any(|loc|matches!(loc.instruction,Instruction::Load(_))){
-                changes.push(Vec::new());continue;
+            // Slotless bodies need no scan. Charge the fast-path search
+            // for all other bodies, including those without a load.
+            if remaining==0||body.slots==0{changes.push(Vec::new());continue;}
+            let mut has_load=false;
+            for loc in &body.code{
+                if charge(&mut remaining,1).is_none(){break;}
+                if matches!(loc.instruction,Instruction::Load(_)){has_load=true;break;}
             }
+            if !has_load{changes.push(Vec::new());continue;}
             // Reserve a deterministic bounded allowance per body. The SSA
             // construction and solver share this allowance.
             // No module-wide unbounded retry on complex CFGs.
             let allowance=remaining.min(body.code.len().saturating_add(body.slots).saturating_mul(64).saturating_add(1024));
             remaining-=allowance;
             let edits=if allowance==0{Vec::new()}else{replacements_mode(program,id,allowance,conditional).unwrap_or_default()};
+            // The first actual rewrite must also admit cloning the whole
+            // verified module, including otherwise unmodified bodies.
+            if !edits.is_empty()&&!materialization_reserved{
+                if charge(&mut remaining,program.instruction_count()).is_none(){
+                    changes.push(Vec::new());continue;
+                }
+                materialization_reserved=true;
+            }
             changes.push(edits);
         }
         if changes.iter().all(Vec::is_empty){program.check_limits(limits)?;return Ok(program.clone());}
@@ -364,6 +386,26 @@ mod tests{
         assert!(replacements_mode(&p,0,construction,true).is_none());
         assert_eq!(replacements_mode(&p,0,10000,false),Some(vec![(2,Constant::Int(42))]));
         assert_eq!(replacements_mode(&p,0,10000,true),Some(vec![(2,Constant::Int(42))]));
+    }
+    #[test]fn no_load_scans_and_final_module_copy_share_the_pass_budget(){
+        use Instruction::*;
+        use ogma_bytecode::{Body,Type};
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let mut entry=Vec::new();
+        for _ in 0..100{entry.push(loc(Push(Value::Int(1))));entry.push(loc(Store(0)));}
+        entry.push(loc(Halt));
+        let p=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:1,code:entry},
+            Body{name:"f".into(),params:vec![],result:Some(Type::Int),slots:1,code:
+                vec![Push(Value::Int(42)),Store(0),Load(0),Return].into_iter().map(loc).collect()},
+        ],VerifyLimits::default()).unwrap();
+        // 201 entry scans, 3 function scans, reserved per-body analysis
+        // 1344, and 205 instructions for final module materialization.
+        let exact=201+3+1344+205;
+        let short=transform_with_budget(&p,VerifyLimits::default(),exact-1).unwrap();
+        assert!(std::ptr::eq(p.bodies(),short.bodies()));
+        let full=transform_with_budget(&p,VerifyLimits::default(),exact).unwrap();
+        assert!(matches!(full.bodies()[1].code[2].instruction,Push(Value::Int(42))));
     }
     #[test]fn unoptimizable_entry_does_not_starve_later_function(){
         use Instruction::*;

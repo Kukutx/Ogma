@@ -86,9 +86,10 @@ fn build_impl(program:&Program,body_id:usize,work:&mut usize)->Result<StackSsa,D
         charge(work,args.len())?;
         let mut stack=args.clone();
         let block=&graph.blocks()[id];
+        // Admit the complete operation vector before reserving it.
+        charge(work,block.end-block.start)?;
         let mut operations=Vec::with_capacity(block.end-block.start);
         for pc in block.start..block.end{
-            charge(work,1)?;
             let instruction=&body.code[pc].instruction;
             let local=local_at[pc];
             use Instruction::*;
@@ -146,6 +147,7 @@ fn build_impl(program:&Program,body_id:usize,work:&mut usize)->Result<StackSsa,D
                     return Err(error("inconsistent stack SSA edge types"));
                 }
             }else{
+                charge(work,stack.len())?;
                 let mut args=Vec::with_capacity(stack.len());
                 for (index,&value) in stack.iter().enumerate(){
                     let ty=values[value].ty;
@@ -157,9 +159,11 @@ fn build_impl(program:&Program,body_id:usize,work:&mut usize)->Result<StackSsa,D
         }
         // Keep the argument list available until all incoming edges have
         // been seen, including backedges to an already processed block.
-        let args=arguments[id].as_ref().ok_or_else(||error("missing stack SSA arguments"))?.clone();
-        blocks[id]=Some(Block{id,arguments:args,operations,successors});
+        let args=arguments[id].as_ref().ok_or_else(||error("missing stack SSA arguments"))?;
+        charge(work,args.len())?;
+        blocks[id]=Some(Block{id,arguments:args.clone(),operations,successors});
     }
+    charge(work,n)?;
     Ok(StackSsa{locals,values,blocks:blocks.into_iter().flatten().collect()})
 }
 
@@ -180,6 +184,20 @@ mod tests{
                 }
             }
         }
+    }
+    #[test]fn stack_ssa_materialization_consumes_exact_shared_allowance(){
+        use Instruction::*;
+        let mut ops=vec![Push(Literal::Int(7)),Jump(2)];
+        for _ in 0..128{ops.extend([Push(Literal::Int(1)),Binary(Op::Add)]);}
+        ops.extend([Print,Halt]);
+        let p=Program::new(code(ops),0,VerifyLimits::default()).unwrap();
+        let mut work=MAX_WORK;
+        let expected=build_with_remaining(&p,0,&mut work).unwrap();
+        let consumed=MAX_WORK-work;
+        let mut exact=consumed;
+        assert_eq!(build_with_remaining(&p,0,&mut exact).unwrap(),expected);
+        assert_eq!(exact,0);
+        assert!(build_with_budget(&p,0,consumed-1).is_err());
     }
     #[test]fn diamond_passes_distinct_values_to_same_block_argument(){
         use Instruction::*;
