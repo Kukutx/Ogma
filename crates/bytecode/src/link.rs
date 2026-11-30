@@ -51,14 +51,16 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
             .filter(|n|*n<=limits.instructions).ok_or_else(||error("linked instruction limit exceeded"))?;
     }
     if instructions>limits.instructions{return Err(error("linked instruction limit exceeded"));}
-    let mut imports=BTreeMap::new();
+    let mut imports=BTreeMap::<Scope,BTreeMap<&str,(usize,&Body,usize)>>::new();
+    let mut import_count=0usize;
     for (scope,binding) in bindings{
         if matches!(scope,Scope::Local(Importer::Library(i)) if i>=libraries.len()){return Err(error("invalid binding importer"));}
         let lib=libraries.get(binding.library).ok_or_else(||error("invalid binding library"))?;
         let body=lib.program.bodies().get(binding.function).filter(|b|b.result.is_some()).ok_or_else(||error("invalid binding function"))?;
-        if imports.insert((scope,binding.import),(bases[binding.library]+binding.function,body)).is_some(){return Err(error("duplicate import binding"));}
+        if imports.entry(scope).or_default().insert(binding.import,(bases[binding.library]+binding.function,body,import_count)).is_some(){return Err(error("duplicate import binding"));}
+        import_count+=1;
     }
-    let mut used=BTreeSet::new();
+    let mut used=vec![false;import_count];
     let mut map=SourceMap::default();
     let mut bodies=Vec::with_capacity(count);
     let mut append=|program:&Program,namespace:&str,base:usize,skip:usize,importer:Importer|->Result<(),Diagnostic>{
@@ -75,12 +77,12 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
                 match &loc.instruction{
                     Instruction::Call(id)=>loc.instruction=Instruction::Call(base+*id),
                     Instruction::HostCall(sig)=>{
-                        if let Some((key,(id,target)))=imports.get_key_value(&(scope,sig.name.as_str())){
+                        if let Some((id,target,index))=imports.get(&scope).and_then(|names|names.get(sig.name.as_str())){
                             if sig.params!=target.params||Some(sig.result)!=target.result{
                                 let e=Diagnostic::new(loc.span,"linked import signature mismatch");
                                 return Err(if mapped{map.annotate(e)}else{e});
                             }
-                            used.insert(*key);
+                            used[*index]=true;
                             loc.instruction=Instruction::Call(*id);
                         }
                     }
@@ -93,7 +95,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
     };
     append(entry,"",0,0,Importer::Entry)?;
     for (i,lib) in libraries.iter().enumerate(){append(lib.program,lib.namespace,bases[i],1,Importer::Library(i))?;}
-    if used.len()!=imports.len(){return Err(error("unused import binding"));}
+    if used.contains(&false){return Err(error("unused import binding"));}
     let program=Program::module(bodies,limits).map_err(|e|if mapped{map.annotate(e)}else{e})?;
     if mapped{program.with_source_map(map)}else{Ok(program)}
 }
