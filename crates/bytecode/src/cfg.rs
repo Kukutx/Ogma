@@ -48,3 +48,174 @@ impl Graph{
         Ok(seen)
     }
 }
+
+
+/// Reachable control-flow dominance, indexed by basic-block ID rather than PC.
+/// Entry and unreachable blocks have no immediate dominator. A reachable
+/// block dominates itself; unreachable blocks have no dominance relation.
+#[derive(Debug,Clone)]
+pub struct Dominance{
+    rpo:Vec<usize>,
+    parent:Vec<Option<usize>>,
+    intervals:Vec<Option<(usize,usize)>>,
+}
+impl Dominance{
+    pub fn reverse_postorder(&self)->&[usize]{&self.rpo}
+    pub fn immediate_dominator(&self,block:usize)->Option<usize>{self.parent.get(block).copied().flatten()}
+    pub fn dominates(&self,a:usize,b:usize)->bool{
+        match (self.intervals.get(a).copied().flatten(),self.intervals.get(b).copied().flatten()){
+            (Some((a0,a1)),Some((b0,b1)))=>a0<=b0&&b1<=a1,
+            _=>false,
+        }
+    }
+}
+const MAX_DOMINANCE_BLOCKS:usize=1_000_000;
+const MAX_DOMINANCE_WORK:usize=16*1024*1024;
+fn dominance_error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
+fn charge(work:&mut usize)->Result<(),Diagnostic>{
+    *work=work.checked_sub(1).ok_or_else(||dominance_error("dominance work limit exceeded"))?;
+    Ok(())
+}
+impl Graph{
+    /// Iterative DFS and reverse-postorder immediate-dominator fixed point.
+    /// No recursion or quadratic bit matrix; the worklist and predecessor
+    /// lists are bounded by graph size. Path intersection work is capped.
+    pub fn dominance(&self)->Result<Dominance,Diagnostic>{
+        self.dominance_with_budget(MAX_DOMINANCE_WORK)
+    }
+    pub fn dominance_with_budget(&self,budget:usize)->Result<Dominance,Diagnostic>{
+        let n=self.blocks.len();
+        if n>MAX_DOMINANCE_BLOCKS{return Err(dominance_error("dominance block limit exceeded"));}
+        let mut work=budget.min(MAX_DOMINANCE_WORK);
+        let mut seen=vec![false;n];
+        let mut rpo=Vec::new();
+        let mut pending=vec![(0usize,0usize)];
+        seen[0]=true;
+        let mut predecessors=vec![Vec::<usize>::new();n];
+        while let Some((id,edge))=pending.pop(){
+            charge(&mut work)?;
+            if edge==2{rpo.push(id);continue;}
+            pending.push((id,edge+1));
+            if let Some(pc)=self.blocks[id].successors[edge]{
+                let target=self.block_at(pc).ok_or_else(||dominance_error("control flow falls off program"))?;
+                // Each node has at most two edges, which may coincide.
+                if edge==0||self.blocks[id].successors[0]!=Some(pc){predecessors[target].push(id);}
+                if !seen[target]{seen[target]=true;pending.push((target,0));}
+            }
+        }
+        rpo.reverse();
+        let mut rank=vec![usize::MAX;n];
+        for (i,&id) in rpo.iter().enumerate(){rank[id]=i;}
+        let mut parent=vec![None;n];parent[0]=Some(0);
+        loop{
+            let mut changed=false;
+            for &id in rpo.iter().skip(1){
+                charge(&mut work)?;
+                let mut candidate=None;
+                for &pred in &predecessors[id]{
+                    charge(&mut work)?;
+                    if parent[pred].is_none(){continue;}
+                    candidate=Some(match candidate{
+                        None=>pred,
+                        Some(mut a)=>{
+                            let mut b=pred;
+                            while a!=b{
+                                charge(&mut work)?;
+                                if rank[a]>rank[b]{a=parent[a].ok_or_else(||dominance_error("invalid dominance ancestor"))?;}
+                                else{b=parent[b].ok_or_else(||dominance_error("invalid dominance ancestor"))?;}
+                            }
+                            a
+                        }
+                    });
+                }
+                if candidate.is_some()&&candidate!=parent[id]{parent[id]=candidate;changed=true;}
+            }
+            if !changed{break;}
+        }
+        // Number the dominator tree with entry/exit intervals. Queries are
+        // then O(1), including arbitrary block IDs and unreachable blocks.
+        let mut children=vec![Vec::<usize>::new();n];
+        for &id in rpo.iter().skip(1){
+            let p=parent[id].ok_or_else(||dominance_error("missing immediate dominator"))?;
+            children[p].push(id);
+        }
+        parent[0]=None;
+        let mut intervals=vec![None;n];
+        let mut stack=vec![(0usize,false)];
+        let mut tick=0usize;
+        while let Some((id,leaving))=stack.pop(){
+            charge(&mut work)?;
+            if leaving{
+                let (start,_)=intervals[id].ok_or_else(||dominance_error("missing dominance interval"))?;
+                intervals[id]=Some((start,tick));tick+=1;
+            }else{
+                intervals[id]=Some((tick,tick));tick+=1;
+                stack.push((id,true));
+                for &child in children[id].iter().rev(){stack.push((child,false));}
+            }
+        }
+        Ok(Dominance{rpo,parent,intervals})
+    }
+}
+#[cfg(test)]
+mod dominance_tests{
+    use super::*;
+    use crate::Value;
+    fn graph(ops:Vec<Instruction>)->Graph{
+        Graph::build(&ops.into_iter().map(|instruction|Located{instruction,span:Span{start:0,end:0}}).collect::<Vec<_>>()).unwrap()
+    }
+    #[test]fn diamond_loop_and_unreachable_blocks(){
+        use Instruction::*;
+        let g=graph(vec![Push(Value::Bool(true)),JumpFalse(3),Jump(4),Jump(4),
+            Push(Value::Bool(true)),JumpFalse(7),Jump(4),Halt,Halt]);
+        let d=g.dominance().unwrap();
+        let id=|pc|g.block_at(pc).unwrap();
+        for pc in [2,3,4]{assert_eq!(d.immediate_dominator(id(pc)),Some(id(0)));}
+        for pc in [6,7]{assert_eq!(d.immediate_dominator(id(pc)),Some(id(4)));}
+        assert!(d.dominates(id(4),id(6)));assert!(!d.dominates(id(2),id(4)));
+        assert!(!d.dominates(id(8),id(8)));assert!(!d.dominates(usize::MAX,id(0)));
+        assert_eq!(d.immediate_dominator(id(8)),None);
+        assert_eq!(d.reverse_postorder().len(),6);
+        assert!(g.dominance_with_budget(1).is_err());
+    }
+    #[test]fn iterative_dominance_agrees_with_path_removal_model(){
+        use Instruction::*;
+        let mut seed=1u64;
+        for _ in 0..256{
+            // Each block has two possible edges. Fallthrough is an edge to
+            // the next block; the final block is a terminal sink.
+            let mut code=Vec::new();
+            for i in 0..15{
+                seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let target=((seed>>32)%16) as usize;
+                code.push(Push(Value::Bool(true)));code.push(JumpFalse(2*target));
+                assert_eq!(code.len(),2*(i+1));
+            }
+            code.push(Halt);
+            let g=graph(code);let d=g.dominance().unwrap();
+            let reachable=g.reachable().unwrap();
+            for a in 0..g.blocks().len(){
+                // In a reference walk that excludes a, b is dominated by
+                // a exactly when b was reachable but cannot still be reached.
+                let mut visited=vec![false;g.blocks().len()];
+                let mut todo=Vec::new();
+                if a!=0{visited[0]=true;todo.push(0);}
+                while let Some(id)=todo.pop(){
+                    for pc in g.blocks()[id].successors.into_iter().flatten(){
+                        let next=g.block_at(pc).unwrap();
+                        if next!=a&&!visited[next]{visited[next]=true;todo.push(next);}
+                    }
+                }
+                for b in 0..visited.len(){assert_eq!(d.dominates(a,b),reachable[b]&&!visited[b]);}
+            }
+        }
+    }
+    #[test]fn long_chains_do_not_use_the_native_stack(){
+        use Instruction::*;
+        let mut code:Vec<_>=(1..50_000).map(Jump).collect();code.push(Halt);
+        let g=graph(code);let d=g.dominance().unwrap();
+        assert_eq!(d.reverse_postorder().len(),50_000);
+        assert_eq!(d.immediate_dominator(49_999),Some(49_998));
+        assert!(d.dominates(0,49_999));assert!(!d.dominates(49_999,0));
+    }
+}
