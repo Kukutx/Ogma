@@ -746,3 +746,37 @@ fn registry_preflight_is_transitive_exact_and_excludes_uninvoked_entry(){
     assert_eq!(out,vec![Value::Int(1),Value::Int(7)]);
     assert!(host.prepare_function(&p,0,&[],Limits::default(),&mut out).is_err());
 }
+
+#[test]
+fn slot_packing_reuses_disjoint_exact_types_and_preserves_loop_carried_values(){
+    use ogma::{bytecode::{Instruction::*,Located,Program,VerifyLimits,codec,Op},optimizer::{self,SlotPacking},vm};
+    use ogma::bytecode::Type;
+    let limits=VerifyLimits::default();
+    let loc=|instruction|Located{instruction,span:ogma::Span{start:0,end:0}};
+    let p=Program::new(vec![
+        Push(Value::Int(1)),Store(0),Load(0),Print,
+        Push(Value::Int(2)),Store(1),Load(1),Print,
+        Push(Value::Bool(true)),Store(2),Load(2),Print,Halt,
+    ].into_iter().map(loc).collect(),3,limits).unwrap();
+    assert_eq!(p.local_types(0).unwrap(),vec![Some(Type::Int),Some(Type::Int),Some(Type::Bool)]);
+    let q=optimizer::optimize(&p,&[&SlotPacking],VerifyLimits{slots:2,..limits}).unwrap();
+    assert_eq!(q.slot_count(),2);
+    assert_eq!(q.instruction_count(),p.instruction_count());
+    assert_eq!(vm::execute(&q,100).unwrap().output,vm::execute(&p,100).unwrap().output);
+    // slot 0 lives across the backward edge while slot 1 is assigned later.
+    let p=Program::new(vec![
+        Push(Value::Int(0)),Store(0),Load(0),Push(Value::Int(3)),Binary(Op::Lt),JumpFalse(15),
+        Push(Value::Int(7)),Store(1),Load(1),Print,
+        Load(0),Push(Value::Int(1)),Binary(Op::Add),Store(0),Jump(2),
+        Halt,
+    ].into_iter().map(loc).collect(),2,limits).unwrap();
+    let q=optimizer::optimize(&p,&[&SlotPacking],limits).unwrap();
+    assert_eq!(q.slot_count(),2);
+    assert_eq!(vm::execute(&q,100).unwrap().output,vec![Value::Int(7);3]);
+    let p=compile("fn f(n:int)->int {let a=n+1;print(a);let b=n+2;print(b);return n;}print(f(4));").unwrap();
+    let q=optimizer::optimize(&p,&[&SlotPacking],limits).unwrap();
+    let body=q.bodies().iter().find(|b|b.name=="f").unwrap();
+    assert_eq!(body.slots,2);
+    let q=codec::decode(&codec::encode(&q).unwrap(),limits).unwrap();
+    assert_eq!(vm::execute(&q,100).unwrap().output,vec![Value::Int(5),Value::Int(6),Value::Int(4)]);
+}

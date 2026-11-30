@@ -20,7 +20,7 @@ fn charge(work:&mut usize,n:usize,loc:&crate::Located)->Result<(),Diagnostic>{
     *work=work.checked_sub(n).ok_or_else(||Diagnostic::new(loc.span,"type analysis work limit exceeded"))?;
     Ok(())
 }
-pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usize)->Result<usize,Diagnostic>{
+pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usize)->Result<(usize,Vec<Option<Type>>),Diagnostic>{
     use Instruction::*;
     let code=&body.code;
     let graph=crate::cfg::Graph::build(code)?;
@@ -143,5 +143,5 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
             if changed&&!queued[next]{queued[next]=true;pending.push(next);}
         }
     }
-    Ok(max_stack)
+    Ok((max_stack,slot_types))
 }

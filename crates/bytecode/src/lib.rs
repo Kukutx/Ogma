@@ -98,7 +98,16 @@ impl Program {
                 _ => {}
             }
         }
-        verify::verify(body,bodies,limits,work)
+        verify::verify(body,bodies,limits,work).map(|(stack,_)|stack)
+    }
+    /// Recompute exact verified local types on demand, without retaining an
+    /// extra type table in every loaded module. Unreachable-only or unused
+    /// slots have no known type. This uses the same bounded verifier.
+    pub fn local_types(&self,id:usize)->Result<Vec<Option<Type>>,Diagnostic>{
+        let body=self.bodies.get(id).ok_or_else(||Diagnostic::new(Span{start:0,end:0},"invalid function body"))?;
+        let limits=VerifyLimits{instructions:self.instructions,slots:self.max_slots,stack:self.max_stack};
+        let mut work=verify::MAX_WORK;
+        verify::verify(body,&self.bodies,limits,&mut work).map(|(_,types)|types)
     }
     /// Recheck caller limits against the facts recorded by the verifier.
     /// Bodies are immutable; no dataflow analysis or code clone is needed.

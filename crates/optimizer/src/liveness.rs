@@ -23,8 +23,7 @@ fn outgoing(graph:&Graph,states:&[Vec<u64>],id:usize,live:&mut[u64],work:&mut us
     }
     Some(())
 }
-fn transform(body:&Body,work:&mut usize)->Option<Body>{
-    if body.slots==0{return None;}
+fn analyze(body:&Body,work:&mut usize)->Option<(Graph,Vec<Vec<u64>>)> {
     charge(work,body.code.len())?;
     let graph=Graph::build(&body.code).ok()?;
     let blocks=graph.blocks();let words=body.slots.div_ceil(64);
@@ -56,6 +55,13 @@ fn transform(body:&Body,work:&mut usize)->Option<Body>{
             }
         }
     }
+    Some((graph,states))
+}
+fn transform(body:&Body,work:&mut usize)->Option<Body>{
+    if body.slots==0{return None;}
+    let (graph,states)=analyze(body,work)?;
+    let blocks=graph.blocks();
+    let mut live=vec![0;body.slots.div_ceil(64)];
     // Complete the analysis before modifying any instruction. A budget
     // failure at any point returns None and retains the original body.
     let mut dead=vec![false;body.code.len()];
@@ -93,6 +99,91 @@ impl Pass for DeadStores{
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
         let mut work=MAX_WORK;
         let changes:Vec<_>=program.bodies().iter().map(|body|transform(body,&mut work)).collect();
+        if changes.iter().all(Option::is_none){program.check_limits(limits)?;return Ok(program.clone());}
+        let bodies=changes.into_iter().zip(program.bodies()).map(|(new,old)|new.unwrap_or_else(||old.clone())).collect();
+        verify_like(bodies,limits,program)
+    }
+}
+/// Conservative live-interval packing. Live-in/out values cover their
+/// entire block, and every explicit load/store covers its own instruction.
+/// This includes back edges, so a loop-carried local cannot be overwritten
+/// by a later store on the next iteration.
+fn pack(body:&Body,types:&[Option<ogma_bytecode::Type>],work:&mut usize)->Option<Body>{
+    use std::{cmp::Reverse,collections::BinaryHeap};
+    use ogma_bytecode::{Scalar,MAX_ARRAY_RANK};
+    if body.slots<=body.params.len(){return None;}
+    let (graph,states)=analyze(body,work)?;
+    charge(work,body.slots)?;
+    let mut intervals=vec![None::<(usize,usize)>;body.slots];
+    let mut extend=|slot:usize,start:usize,end:usize|{
+        let interval=&mut intervals[slot];
+        *interval=Some(match *interval{Some((a,b))=>(a.min(start),b.max(end)),None=>(start,end)});
+    };
+    let mut live=vec![0;body.slots.div_ceil(64)];
+    for (id,block) in graph.blocks().iter().enumerate(){
+        outgoing(&graph,&states,id,&mut live,work)?;
+        charge(work,live.len())?;
+        for (i,(a,b)) in states[id].iter().zip(&live).enumerate(){
+            let mut bits=*a|*b;
+            while bits!=0{
+                charge(work,1)?;
+                let bit=bits.trailing_zeros() as usize;
+                extend(i*64+bit,block.start,block.end-1);
+                bits&=bits-1;
+            }
+        }
+        charge(work,block.end-block.start)?;
+        for pc in block.start..block.end{
+            if let Instruction::Load(i)|Instruction::Store(i)=body.code[pc].instruction{extend(i,pc,pc);}
+        }
+    }
+    let mut order:Vec<_>=intervals.into_iter().enumerate().skip(body.params.len())
+        .filter_map(|(slot,range)|range.map(|(start,end)|(start,end,slot))).collect();
+    let log=usize::BITS as usize-order.len().max(1).leading_zeros() as usize;
+    charge(work,order.len().checked_mul(log+1)?)?;
+    order.sort_unstable();
+    let mut remap:Vec<_>=(0..body.slots).collect();
+    let mut slots=body.params.len();
+    let mut heaps:[BinaryHeap<Reverse<(usize,usize)>>;5*(MAX_ARRAY_RANK as usize+1)]=std::array::from_fn(|_|BinaryHeap::new());
+    for (start,end,old) in order{
+        let physical=if let Some(ty)=types[old]{
+            let (base,rank)=ty.base_rank();
+            let class=rank as usize*5+match base{Scalar::Int=>0,Scalar::Float=>1,Scalar::Bool=>2,Scalar::Char=>3,Scalar::String=>4};
+            let heap=&mut heaps[class];
+            let slot=if heap.peek().is_some_and(|Reverse((last,_))|*last<start){
+                heap.pop()?.0.1
+            }else{let slot=slots;slots+=1;slot};
+            heap.push(Reverse((end,slot)));slot
+        }else{
+            // The verifier knows no type for unreachable-only references.
+            // Keep their identities separate rather than guessing a type.
+            let slot=slots;slots+=1;slot
+        };
+        remap[old]=physical;
+    }
+    if slots>=body.slots{return None;}
+    let mut result=body.clone();
+    for loc in &mut result.code{
+        if let Instruction::Load(i)|Instruction::Store(i)=&mut loc.instruction{*i=remap[*i];}
+    }
+    result.slots=slots;Some(result)
+}
+/// Opt-in local slot reuse after verified liveness analysis. Parameters
+/// remain pinned, and only identical static types may share a slot.
+#[derive(Default)]
+pub struct SlotPacking;
+impl Pass for SlotPacking{
+    fn name(&self)->&str{"slot-packing"}
+    fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
+        let mut work=MAX_WORK;
+        let mut changes=Vec::with_capacity(program.bodies().len());
+        for (id,body) in program.bodies().iter().enumerate(){
+            let changed=if body.slots>body.params.len()&&work>0{
+                let types=program.local_types(id)?;
+                pack(body,&types,&mut work)
+            }else{None};
+            changes.push(changed);
+        }
         if changes.iter().all(Option::is_none){program.check_limits(limits)?;return Ok(program.clone());}
         let bodies=changes.into_iter().zip(program.bodies()).map(|(new,old)|new.unwrap_or_else(||old.clone())).collect();
         verify_like(bodies,limits,program)
