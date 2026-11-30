@@ -125,6 +125,18 @@ pub fn parse(tokens: Vec<Token>) -> Result<Vec<Stmt>, Diagnostic> {
     if tokens[..tokens.len()-1].iter().any(|t|matches!(t.kind,Kind::Eof)){
         return Err(Diagnostic::new(Span{start:0,end:0},"unexpected early EOF token"));
     }
+    // Public callers can construct tokens without using the lexer. Reject
+    // invalid scalar literals and source spans before creating an AST.
+    for token in &tokens{
+        if token.span.start>token.span.end||token.span.end>u32::MAX as usize{
+            return Err(Diagnostic::new(token.span,"invalid token span"));
+        }
+        match &token.kind{
+            Kind::Float(v) if !v.is_finite()=>return Err(Diagnostic::new(token.span,"non-finite float")),
+            Kind::String(v) if v.len()>MAX_STRING_BYTES=>return Err(Diagnostic::new(token.span,"string size limit exceeded")),
+            _=>{}
+        }
+    }
     let mut p = Parser { tokens, i: 0, depth: 0 };
     let mut stmts = Vec::new();
     while !p.at(&Kind::Eof) { if !p.eat(&Kind::Semi){stmts.push(p.statement()?);} }
@@ -135,7 +147,15 @@ impl Parser {
     fn current(&self) -> &Token { &self.tokens[self.i] }
     fn at(&self, kind: &Kind) -> bool { std::mem::discriminant(&self.current().kind) == std::mem::discriminant(kind) }
     fn next(&mut self) -> Token {
-        let t = self.current().clone();
+        // Move owned token text rather than copy it. Preserve the previous
+        // token's discriminant and span for statement-tail detection.
+        let token=&mut self.tokens[self.i];
+        let kind=match &mut token.kind{
+            Kind::Ident(name)=>Kind::Ident(std::mem::take(name)),
+            Kind::String(value)=>Kind::String(std::mem::take(value)),
+            other=>other.clone(),
+        };
+        let t=Token{kind,span:token.span};
         if self.i + 1 < self.tokens.len() { self.i += 1; }
         t
     }
@@ -188,7 +208,7 @@ impl Parser {
     fn statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.current().span.start;
         if self.at(&Kind::LBrace) { return self.block(); }
-        let kind = match self.current().kind.clone() {
+        let kind = match &self.current().kind {
             Kind::Import => { self.next(); StmtKind::Import(self.name()?) }
             Kind::Fn | Kind::Extern => {
                 let external=self.eat(&Kind::Extern);
@@ -244,8 +264,8 @@ impl Parser {
                 StmtKind::Declare(mutable,ty,name,init)
             }
             Kind::Print => { self.next(); self.expect(&Kind::LParen)?; let e = self.expr(0)?; self.expect(&Kind::RParen)?; StmtKind::Print(e) }
-            Kind::Ident(name) if matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(Kind::Assign)) => {
-                self.next(); self.next(); StmtKind::Assign(name, self.expr(0)?)
+            Kind::Ident(_) if matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(Kind::Assign)) => {
+                let name=self.name()?; self.next(); StmtKind::Assign(name, self.expr(0)?)
             }
             _ => StmtKind::Expr(self.expr(0)?),
         };
@@ -278,7 +298,7 @@ impl Parser {
             Kind::String(n)=>Value::String(n.into()),
             Kind::Minus=>{let next=self.next();match next.kind{
                 Kind::MinMagnitude=>Value::Int(i64::MIN),
-                Kind::Int(n)=>Value::Int(-n),
+                Kind::Int(n)=>Value::Int(n.checked_neg().ok_or_else(||Diagnostic::new(next.span,"integer pattern out of range"))?),
                 _=>return Err(Diagnostic::new(next.span,"expected integer pattern")),
             }},
             _=>return Err(Diagnostic::new(tok.span,"expected scalar literal or wildcard pattern")),
@@ -391,4 +411,31 @@ fn binary(k: &Kind) -> Option<(Op, u8)> {
         Kind::Plus => (Op::Add, 5), Kind::Minus => (Op::Sub, 5),
         Kind::Star => (Op::Mul, 6), Kind::Slash => (Op::Div, 6), Kind::Percent => (Op::Rem, 6), _ => return None,
     })
+}
+
+
+#[cfg(test)]
+mod token_boundary_tests{
+    use super::*;
+    fn token(kind:Kind)->Token{Token{kind,span:Span{start:0,end:0}}}
+    #[test]fn raw_token_literals_are_checked_without_panicking(){
+        let mut tokens=crate::lexer::lex("print(match 0 { -1 => 1, _ => 0 });").unwrap();
+        let bad=tokens.iter_mut().find(|t|matches!(t.kind,Kind::Int(1))).unwrap();
+        bad.kind=Kind::Int(i64::MIN);
+        assert!(parse(tokens).unwrap_err().message.contains("integer pattern out of range"));
+        for kind in [Kind::Float(f64::NAN),Kind::Float(f64::INFINITY),Kind::String("x".repeat(MAX_STRING_BYTES+1))]{
+            assert!(parse(vec![token(kind),token(Kind::Eof)]).is_err());
+        }
+        let mut t=token(Kind::Int(1));t.span=Span{start:2,end:1};
+        assert!(parse(vec![t,token(Kind::Eof)]).unwrap_err().message.contains("token span"));
+    }
+    #[test]fn moving_token_text_preserves_function_tail_and_assignment(){
+        let ast=parse(crate::lexer::lex("fn f()->string { let mut value=\"first\"; value=\"second\"; value }").unwrap()).unwrap();
+        let StmtKind::Function(_,_,_,body)=&ast[0].kind else{panic!("expected function")};
+        let StmtKind::Block(items)=&body.kind else{panic!("expected block")};
+        assert!(matches!(&items[1].kind,StmtKind::Assign(name,e) if name=="value"&&matches!(&e.kind,ExprKind::Literal(Value::String(s)) if s.as_ref()=="second")));
+        assert!(matches!(&items[2].kind,StmtKind::Return(e) if matches!(&e.kind,ExprKind::Name(n) if n=="value")));
+        let ast=parse(crate::lexer::lex("fn f()->int { -9223372036854775808 }").unwrap()).unwrap();
+        assert_eq!(ast.len(),1);
+    }
 }
