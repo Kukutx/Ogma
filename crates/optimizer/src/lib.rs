@@ -8,6 +8,7 @@ pub use liveness::{DeadStores,SlotPacking};
 mod discard;
 pub use discard::DiscardPure;
 pub mod local_ssa;
+pub mod stack_ssa;
 pub trait Pass {
     fn name(&self)->&str;
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>;
