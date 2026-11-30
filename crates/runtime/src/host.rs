@@ -60,7 +60,13 @@ impl Host for Registry<'_>{
         if expected!=signature||args.len()!=expected.params.len()||args.iter().zip(&expected.params).any(|(v,t)|v.ty()!=*t){
             return Err("host signature mismatch".into());
         }
-        callback(args)
+        // Registry is also a public Host implementation and can be called
+        // without Session. Enforce the same value contract at this boundary.
+        for value in args{cost(value)?;}
+        let result=callback(args)?;
+        if result.ty()!=signature.result{return Err("host return type mismatch".into());}
+        cost(&result)?;
+        Ok(result)
     }
 }
 /// Validate the supported value model before allowing data into the VM.
@@ -74,5 +80,40 @@ pub(crate) fn cost(value:&Value)->Result<(usize,usize),&'static str>{
         // logical byte total. The immutable backing cannot invalidate it.
         Value::Array(a)=>Ok((a.string_bytes(),a.logical_elements())),
         _=>Ok((0,0)),
+    }
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use ogma_bytecode::Type;
+    #[test]fn registry_checks_direct_arguments_before_invoking_callback(){
+        let sig=HostSignature{name:"identity".into(),params:vec![Type::Float],result:Type::Float};
+        let mut calls=0;
+        let mut registry=Registry::new();
+        registry.register(sig.clone(),|args|{calls+=1;Ok(args[0].clone())}).unwrap();
+        for n in [f64::NAN,f64::INFINITY,f64::NEG_INFINITY]{
+            assert!(registry.call(&sig,&[Value::Float(n)]).is_err());
+        }
+        assert!(registry.call(&sig,&[Value::Int(1)]).is_err());
+        assert_eq!(registry.call(&sig,&[Value::Float(1.5)]),Ok(Value::Float(1.5)));
+        drop(registry);assert_eq!(calls,1);
+        let sig=HostSignature{name:"text".into(),params:vec![Type::String],result:Type::String};
+        let mut registry=Registry::new();
+        registry.register(sig.clone(),|_|panic!("invalid argument must not call host")).unwrap();
+        assert!(registry.call(&sig,&[Value::String("x".repeat(MAX_STRING_BYTES+1).into())]).is_err());
+    }
+    #[test]fn registry_rejects_invalid_direct_results(){
+        for value in [Value::Bool(true),Value::Float(f64::NAN),Value::Float(f64::INFINITY)]{
+            let sig=HostSignature{name:"produce".into(),params:vec![],result:Type::Float};
+            let mut registry=Registry::new();
+            registry.register(sig.clone(),move |_|Ok(value.clone())).unwrap();
+            assert!(registry.call(&sig,&[]).is_err());
+        }
+        let sig=HostSignature{name:"produce".into(),params:vec![],result:Type::String};
+        let mut registry=Registry::new();
+        registry.register(sig.clone(),|_|Ok(Value::String("x".repeat(MAX_STRING_BYTES+1).into()))).unwrap();
+        assert!(registry.call(&sig,&[]).is_err());
     }
 }
