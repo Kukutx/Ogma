@@ -107,14 +107,27 @@ fn analyze(body:&Body,bodies:&[Body],graph:&Graph,work:&mut usize)->Option<Vec<O
     Some(states)
 }
 pub(crate) fn replacements(body:&Body,bodies:&[Body],work:&mut usize)->Option<Vec<(usize,Constant)>>{
-    if body.slots==0||!body.code.iter().any(|loc|matches!(loc.instruction,Instruction::Load(_))){return Some(Vec::new());}
+    if body.slots==0{return Some(Vec::new());}
+    // Even the no-load fast path performs a linear instruction scan.
+    // Charge before inspecting each instruction, including skipped bodies.
+    let mut has_load=false;
+    for loc in &body.code{
+        charge(work,1)?;
+        if matches!(loc.instruction,Instruction::Load(_)){has_load=true;break;}
+    }
+    if !has_load{return Some(Vec::new());}
+    // Graph construction is a separate traversal.
     charge(work,body.code.len())?;
     let graph=Graph::build(&body.code).ok()?;
     let states=analyze(body,bodies,&graph,work)?;
     let mut changes=Vec::new();
     for (id,block) in graph.blocks().iter().enumerate(){
-        let Some(mut state)=states[id].clone()else{continue;};
-        charge(work,state.cells())?;
+        // Preflight even the block-index traversal and clone. No dense
+        // state is copied when the remaining allowance cannot pay for it.
+        charge(work,1)?;
+        let Some(saved)=states[id].as_ref()else{continue;};
+        charge(work,saved.cells())?;
+        let mut state=saved.clone();
         for pc in block.start..block.end{
             let loc=&body.code[pc];
             if let Instruction::Load(i)=loc.instruction{
@@ -153,6 +166,38 @@ mod tests{
         let mut work=MAX_WORK;
         let changes=replacements(&p.bodies()[0],p.bodies(),&mut work).unwrap();
         assert_eq!(changes,vec![(2,Constant::Int(7))]);
+    }
+    #[test]fn no_load_bodies_consume_their_scan_allowance(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let mut code=Vec::new();
+        for _ in 0..128{code.push(loc(Push(Value::Int(1))));code.push(loc(Store(0)));}
+        code.push(loc(Halt));
+        let p=Program::new(code,1,VerifyLimits::default()).unwrap();
+        let body=&p.bodies()[0];
+        let mut short=256;
+        assert!(replacements(body,p.bodies(),&mut short).is_none());
+        assert_eq!(short,0);
+        let mut exact=257;
+        assert_eq!(replacements(body,p.bodies(),&mut exact),Some(vec![]));
+        assert_eq!(exact,0);
+        assert!(replacements(body,p.bodies(),&mut exact).is_none());
+    }
+    #[test]fn propagation_rewrite_requires_its_own_remaining_allowance(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let p=Program::new(vec![loc(Push(Value::Int(7))),loc(Store(0)),loc(Load(0)),loc(Print),loc(Halt)],64,VerifyLimits::default()).unwrap();
+        let body=&p.bodies()[0];let graph=Graph::build(&body.code).unwrap();
+        let mut work=MAX_WORK;
+        analyze(body,p.bodies(),&graph,&mut work).unwrap();
+        let analysis=MAX_WORK-work;
+        let mut insufficient=3+body.code.len()+analysis+1;
+        assert!(replacements(body,p.bodies(),&mut insufficient).is_none());
+        let mut full=MAX_WORK;
+        assert_eq!(replacements(body,p.bodies(),&mut full),Some(vec![(2,Constant::Int(7))]));
+        let consumed=MAX_WORK-full;
+        let mut exact=consumed;
+        assert!(replacements(body,p.bodies(),&mut exact).is_some());assert_eq!(exact,0);
+        let mut short=consumed-1;
+        assert!(replacements(body,p.bodies(),&mut short).is_none());
     }
     #[test]fn signed_zero_is_not_merged_as_an_equal_constant(){
         let mut a=State{locals:vec![Some(Constant::Float(0.0f64.to_bits()))],stack:vec![]};
