@@ -57,7 +57,8 @@ pub fn compile_with_limits(stmts:&[Stmt],limits:VerifyLimits)->Result<Program,Di
         }
     }
     let mut remaining=limits.instructions;
-    let mut entry = Compiler::new(&signatures,None,remaining,limits.slots);
+    let mut data=DataBudget::default();
+    let mut entry = Compiler::new(&signatures,None,remaining,limits.slots,&mut data);
     for stmt in stmts { if !matches!(stmt.kind,StmtKind::Function(..)|StmtKind::External(..)) { entry.stmt(stmt)?; } }
     let span = stmts.iter().rev().find(|s|!matches!(s.kind,StmtKind::Function(..)|StmtKind::External(..))).map_or(Span { start:0,end:0 },|s|s.span);
     entry.emit(Instruction::Halt,span)?;
@@ -65,7 +66,7 @@ pub fn compile_with_limits(stmts:&[Stmt],limits:VerifyLimits)->Result<Program,Di
     let mut bodies=vec![Body { name:"<entry>".into(),params:vec![],result:None,code:entry.code,slots:entry.slots }];
     for s in declarations {
         let StmtKind::Function(name,params,result,body)=&s.kind else { unreachable!() };
-        let mut f=Compiler::new(&signatures,Some(*result),remaining,limits.slots);
+        let mut f=Compiler::new(&signatures,Some(*result),remaining,limits.slots,&mut data);
         for (name,ty) in params {
             if f.scopes[0].insert(name.clone(),(f.slots,*ty,false)).is_some() {return Err(Diagnostic::new(s.span,"duplicate parameter"));}
             f.slots+=1;
@@ -77,12 +78,14 @@ pub fn compile_with_limits(stmts:&[Stmt],limits:VerifyLimits)->Result<Program,Di
     }
     Program::module(bodies,limits)
 }
-struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type,bool)>>, slots:usize, free_slots:[Vec<usize>;5*(ogma_syntax::parser::MAX_ARRAY_RANK as usize+1)], signatures:&'a HashMap<String,Signature>, result:Option<Type>, loops:Vec<LoopEdges>, instruction_limit:usize, slot_limit:usize }
+struct Compiler<'a> { code: Vec<Located>, scopes: Vec<HashMap<String,(usize,Type,bool)>>, slots:usize, free_slots:[Vec<usize>;5*(ogma_syntax::parser::MAX_ARRAY_RANK as usize+1)], signatures:&'a HashMap<String,Signature>, result:Option<Type>, loops:Vec<LoopEdges>, instruction_limit:usize, slot_limit:usize, data:&'a mut DataBudget }
+#[derive(Default)]
+struct DataBudget{strings:usize,hosts:usize}
 #[derive(Default)]
 struct LoopEdges{breaks:Vec<usize>,continues:Vec<usize>}
 impl<'a> Compiler<'a> {
-    fn new(signatures:&'a HashMap<String,Signature>, result:Option<Type>,instruction_limit:usize,slot_limit:usize)->Self {
-        Self {code:vec![],scopes:vec![HashMap::new()],slots:0,free_slots:std::array::from_fn(|_|Vec::new()),signatures,result,loops:Vec::new(),instruction_limit,slot_limit}
+    fn new(signatures:&'a HashMap<String,Signature>, result:Option<Type>,instruction_limit:usize,slot_limit:usize,data:&'a mut DataBudget)->Self {
+        Self {code:vec![],scopes:vec![HashMap::new()],slots:0,free_slots:std::array::from_fn(|_|Vec::new()),signatures,result,loops:Vec::new(),instruction_limit,slot_limit,data}
     }
     // The verifier requires one static type per slot throughout a body.
     // Recycle only slots of that exact type, after lexical ownership ends.
@@ -109,6 +112,19 @@ impl<'a> Compiler<'a> {
     fn emit(&mut self, instruction: Instruction, span: Span) -> Result<usize,Diagnostic> {
         let i = self.code.len();
         if i>=self.instruction_limit{return Err(Diagnostic::new(span,"instruction count limit exceeded"));}
+        match &instruction{
+            Instruction::Push(Value::String(s))=>{
+                self.data.strings=self.data.strings.checked_add(s.len())
+                    .filter(|n|*n<=ogma_bytecode::MAX_MODULE_STRING_BYTES)
+                    .ok_or_else(||Diagnostic::new(span,"string constant limit exceeded"))?;
+            }
+            Instruction::HostCall(sig)=>{
+                self.data.hosts=self.data.hosts.checked_add(sig.name.len()+sig.params.len()+1)
+                    .filter(|n|*n<=ogma_bytecode::MAX_MODULE_HOST_BYTES)
+                    .ok_or_else(||Diagnostic::new(span,"host signature budget exceeded"))?;
+            }
+            _=>{}
+        }
         self.code.push(Located { instruction, span }); Ok(i)
     }
     fn patch(&mut self, i: usize) {
@@ -381,6 +397,20 @@ mod budget_tests{
         assert!(compile_with_limits(&tree,VerifyLimits{slots:0,..exact}).unwrap_err().message.contains("local slot"));
         assert!(compile_with_limits(&tree,VerifyLimits{stack:0,..exact}).is_err());
         assert!(compile_with_limits(&[],VerifyLimits{instructions:0,..VerifyLimits::default()}).is_err());
+    }
+    #[test]fn constant_budgets_are_charged_at_emission_even_for_shared_values(){
+        let span=Span{start:1,end:2};let signatures=HashMap::new();
+        let mut data=DataBudget{strings:ogma_bytecode::MAX_MODULE_STRING_BYTES-1,hosts:ogma_bytecode::MAX_MODULE_HOST_BYTES-2};
+        let sig=Arc::new(ogma_bytecode::HostSignature{name:"f".into(),params:vec![],result:Type::Int});
+        {
+            let mut c=Compiler::new(&signatures,None,10,0,&mut data);
+            c.emit(Instruction::Push(Value::String("x".into())),span).unwrap();
+            c.emit(Instruction::HostCall(sig.clone()),span).unwrap();
+        }
+        let mut c=Compiler::new(&signatures,Some(Type::Int),10,0,&mut data);
+        assert!(c.emit(Instruction::Push(Value::String("x".into())),span).unwrap_err().message.contains("string constant"));
+        assert!(c.emit(Instruction::HostCall(sig),span).unwrap_err().message.contains("host signature"));
+        assert!(c.code.is_empty());
     }
     #[test]fn slot_limits_allow_typed_reuse_and_bound_compiler_temporaries(){
         let limits=VerifyLimits{slots:1,..VerifyLimits::default()};

@@ -8,6 +8,9 @@ use ogma_diagnostics::{Diagnostic, Span, source_map::SourceMap};
 use std::sync::{Arc,OnceLock};
 type DependencyCache=Arc<OnceLock<Box<[OnceLock<link::BodyDependencies>]>>>;
 pub use ogma_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS, MAX_ARRAY_RANK, MAX_LOGICAL_ARRAY_ELEMENTS};
+/// Logical encoded constant budgets, shared by codegen and verification.
+pub const MAX_MODULE_STRING_BYTES:usize=8*1024*1024;
+pub const MAX_MODULE_HOST_BYTES:usize=8*1024*1024;
 #[derive(Debug, Clone)]
 pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), MakeNestedArray(Type,usize), Index, Length, HostCall(std::sync::Arc<HostSignature>) }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -63,14 +66,14 @@ impl Program {
                 if loc.span.start>loc.span.end || loc.span.end>u32::MAX as usize{return Err(Diagnostic::new(loc.span,"invalid source span"));}
                 if let Instruction::HostCall(sig)=&loc.instruction{
                     if !sig.valid(){return Err(Diagnostic::new(loc.span,"invalid host signature"));}
-                    host_bytes=host_bytes.checked_add(sig.name.len()+sig.params.len()+1).filter(|n|*n<=8*1024*1024).ok_or_else(||Diagnostic::new(loc.span,"host signature budget exceeded"))?;
+                    host_bytes=host_bytes.checked_add(sig.name.len()+sig.params.len()+1).filter(|n|*n<=MAX_MODULE_HOST_BYTES).ok_or_else(||Diagnostic::new(loc.span,"host signature budget exceeded"))?;
                     if let Some(old)=host_names.insert(sig.name.as_str(),sig.as_ref()){
                         if old!=sig.as_ref(){return Err(Diagnostic::new(loc.span,"conflicting host signatures"));}
                     }
                 }
                 if let Instruction::Push(Value::String(s))=&loc.instruction {
                     string_bytes=string_bytes.checked_add(s.len()).ok_or_else(||Diagnostic::new(loc.span,"string constant size overflow"))?;
-                    if s.len()>MAX_STRING_BYTES || string_bytes>8*1024*1024 {return Err(Diagnostic::new(loc.span,"string constant limit exceeded"));}
+                    if s.len()>MAX_STRING_BYTES || string_bytes>MAX_MODULE_STRING_BYTES {return Err(Diagnostic::new(loc.span,"string constant limit exceeded"));}
                 }
             }
         }

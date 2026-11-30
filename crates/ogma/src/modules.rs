@@ -72,13 +72,17 @@ pub fn compile<R:ModuleResolver+?Sized>(entry:&str,resolver:&mut R,limits:Limits
 /// Compile linked source with a map that also resolves runtime diagnostics.
 /// Source identities and offsets are deterministic for the same import graph.
 pub fn compile_with_sources<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&mut R,limits:Limits)->Result<(bytecode::Program,SourceMap),Diagnostic>{
+    compile_with_sources_and_limits(entry_name,entry,resolver,limits,bytecode::VerifyLimits::default())
+}
+/// Apply module-loading and emitted-bytecode limits independently.
+pub fn compile_with_sources_and_limits<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&mut R,limits:Limits,bytecode_limits:bytecode::VerifyLimits)->Result<(bytecode::Program,SourceMap),Diagnostic>{
     let mut map=SourceMap::default();
-    match compile_inner(entry_name,entry,resolver,limits,&mut map){
+    match compile_inner(entry_name,entry,resolver,limits,bytecode_limits,&mut map){
         Ok(program)=>program.with_source_map(map.clone()).map(|p|(p,map)),
         Err(e)=>Err(map.annotate(e)),
     }
 }
-fn compile_inner<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&mut R,limits:Limits,map:&mut SourceMap)->Result<bytecode::Program,Diagnostic>{
+fn compile_inner<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&mut R,limits:Limits,bytecode_limits:bytecode::VerifyLimits,map:&mut SourceMap)->Result<bytecode::Program,Diagnostic>{
     let span=Span{start:0,end:0};
     if entry.len()>limits.total_source_bytes{return Err(error(span,entry_name,"aggregate source limit exceeded"));}
     let mut root=parse_unit(entry_name,entry,false,map,span)?;
@@ -88,7 +92,7 @@ fn compile_inner<R:ModuleResolver+?Sized>(entry_name:&str,entry:&str,resolver:&m
     rewrite_unit("",&mut root,&exports)?;
     let mut linked=root.ast;
     for (name,mut unit) in loader.units{rewrite_unit(&name,&mut unit,&exports)?;linked.extend(unit.ast);}
-    compiler::compile(&linked)
+    compiler::compile_with_limits(&linked,bytecode_limits)
 }
 fn rewrite_unit(name:&str,unit:&mut Unit,exports:&BTreeMap<String,BTreeSet<String>>)->Result<(),Diagnostic>{
     let ns=Namespace{name,imports:&unit.imports,local:&unit.functions,exports};
@@ -149,6 +153,18 @@ mod tests{
         fn load(&mut self,n:&str)->Result<String,String>{self.1+=1;self.0.get(n).cloned().ok_or_else(||"not found".into())}
     }
     fn resolver(s:&[(&str,&str)])->Map{Map(s.iter().map(|(n,v)|(n.to_string(),v.to_string())).collect(),0)}
+    #[test]fn linked_source_limits_apply_across_module_bodies(){
+        let entry="import lib; print(lib.f());";
+        let mut r=resolver(&[("lib","fn f()->int = 42;")]);
+        let p=compile(entry,&mut r,Limits::default()).unwrap();
+        let exact=bytecode::VerifyLimits{instructions:p.instruction_count(),slots:p.max_slots(),stack:p.max_stack()};
+        let mut r=resolver(&[("lib","fn f()->int = 42;")]);
+        let (q,_)=compile_with_sources_and_limits("main.ogm",entry,&mut r,Limits::default(),exact).unwrap();
+        assert_eq!(vm::execute(&q,100).unwrap().output,vec![Value::Int(42)]);
+        let mut r=resolver(&[("lib","fn f()->int = 42;")]);
+        let e=compile_with_sources_and_limits("main.ogm",entry,&mut r,Limits::default(),bytecode::VerifyLimits{instructions:exact.instructions-1,..exact}).unwrap_err();
+        assert!(e.message.contains("lib:1:"));assert!(e.message.contains("instruction count"));
+    }
     #[test]fn transitive_namespaces_and_deduplication(){
         let mut r=resolver(&[("math","import helper; fn twice(n: int) -> int {return helper.inc(n)+inc(n);} fn inc(n: int) -> int {return n;}"),("helper","fn inc(n: int) -> int {return n+1;}")]);
         let p=compile("import math; import helper; fn inc(n: int) -> int {return 100;} print(math.twice(3)); print(helper.inc(3)); print(inc(3));",&mut r,Limits::default()).unwrap();
