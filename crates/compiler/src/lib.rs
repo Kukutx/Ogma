@@ -150,6 +150,16 @@ impl<'a> Compiler<'a> {
         else if from == Type::Int && to == Type::Float { self.emit(Instruction::Promote, span)?; Ok(()) }
         else { Err(Diagnostic::new(span, format!("cannot assign {from:?} to {to:?}"))) }
     }
+    // Source control bodies are blocks, but the public AST also accepts
+    // directly constructed single statements. They still own a lexical
+    // scope; declarations must not leak into siblings or the outer body.
+    fn scoped_stmt(&mut self,s:&Stmt)->Result<(),Diagnostic>{
+        if matches!(s.kind,StmtKind::Block(_)){return self.stmt(s);}
+        self.scopes.push(HashMap::new());
+        let result=self.stmt(s);
+        self.close_scope();
+        result
+    }
     fn stmt(&mut self, s: &Stmt) -> Result<(), Diagnostic> {
         use Instruction::*;
         match &s.kind {
@@ -193,18 +203,18 @@ impl<'a> Compiler<'a> {
             StmtKind::If(cond, yes, no) => {
                 self.condition(cond)?;
                 let jf = self.emit(JumpFalse(0), cond.span)?;
-                self.stmt(yes)?;
+                self.scoped_stmt(yes)?;
                 if let Some(no) = no {
-                    let end = self.emit(Jump(0), s.span)?; self.patch(jf); self.stmt(no)?; self.patch(end);
+                    let end = self.emit(Jump(0), s.span)?; self.patch(jf); self.scoped_stmt(no)?; self.patch(end);
                 } else { self.patch(jf); }
             }
             StmtKind::While(cond, body) => {
                 let start = self.code.len(); self.condition(cond)?;
-                let end = self.emit(JumpFalse(0), cond.span)?; self.loops.push(LoopEdges::default()); self.stmt(body)?;
+                let end = self.emit(JumpFalse(0), cond.span)?; self.loops.push(LoopEdges::default()); self.scoped_stmt(body)?;
                 self.emit(Jump(start), s.span)?; self.patch(end); self.close_loop(start);
             }
             StmtKind::Loop(body)=>{
-                let start=self.code.len();self.loops.push(LoopEdges::default());self.stmt(body)?;
+                let start=self.code.len();self.loops.push(LoopEdges::default());self.scoped_stmt(body)?;
                 self.emit(Jump(start),s.span)?;self.close_loop(start);
             }
             StmtKind::Break|StmtKind::Continue=>{
@@ -222,7 +232,7 @@ impl<'a> Compiler<'a> {
                 self.scopes.last_mut().unwrap().insert(name.clone(),(index,Type::Int,false));
                 let start=self.code.len();self.emit(Load(index),s.span)?;self.emit(Load(limit),s.span)?;self.emit(Binary(Op::Lt),s.span)?;
                 let end=self.emit(JumpFalse(0),s.span)?;
-                self.loops.push(LoopEdges::default());self.stmt(body)?;
+                self.loops.push(LoopEdges::default());self.scoped_stmt(body)?;
                 let increment=self.code.len();
                 self.emit(Load(index),s.span)?;self.emit(Push(Value::Int(1)),s.span)?;self.emit(Binary(Op::Add),s.span)?;self.emit(Store(index),s.span)?;
                 self.emit(Jump(start),s.span)?;self.patch(end);self.close_loop(increment);self.close_scope();
