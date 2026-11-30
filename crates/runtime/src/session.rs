@@ -24,11 +24,25 @@ pub struct Session<'p,'h,S:?Sized,H:?Sized>{
     body:usize,pc:usize,slot_base:usize,stack_base:usize,
 }
 fn error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
+// Reserve before changing execution state or invoking a host callback.
+// The requested length is the logical requirement, not an allocator quota.
+fn reserve_len<T>(buffer:&mut Vec<T>,len:usize)->Result<(),&'static str>{
+    if len>buffer.len(){
+        buffer.try_reserve(len-buffer.len()).map_err(|_|"runtime storage capacity exceeded")?;
+    }
+    Ok(())
+}
+fn local_slots(len:usize)->Result<Vec<Option<Value>>,Diagnostic>{
+    let mut slots=Vec::new();
+    reserve_len(&mut slots,len).map_err(error)?;
+    slots.resize(len,None);
+    Ok(slots)
+}
 impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
     pub fn new(program:&'p Program,limits:Limits,sink:&'h mut S,host:&'h mut H)->Result<Self,Diagnostic>{
         if program.slot_count()>limits.slots||program.slot_count()>limits.work{return Err(error("runtime memory limits exceeded"));}
         Ok(Self{program,sink,host,limits,state:State::Active,metrics:Metrics{peak_slots:program.slot_count(),work:program.slot_count(),..Metrics::default()},
-            tail_calls:false,direct:false,result:None,frames:Vec::new(),slots:vec![None;program.slot_count()],stack:Vec::new(),
+            tail_calls:false,direct:false,result:None,frames:Vec::new(),slots:local_slots(program.slot_count())?,stack:Vec::new(),
             body:0,pc:0,slot_base:0,stack_base:0})
     }
     /// Invoke a verified function body directly, without running module entry.
@@ -51,7 +65,7 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
             let work=bytes.checked_add(elements).ok_or_else(||error("work budget exhausted"))?;
             metrics.work=charge(metrics.work,work,limits.work).ok_or_else(||error("work budget exhausted"))?;
         }
-        let mut slots=vec![None;target.slots];
+        let mut slots=local_slots(target.slots)?;
         for (slot,arg) in slots.iter_mut().zip(args){*slot=Some(arg.clone());}
         Ok(Self{program,sink,host,limits,state:State::Active,metrics,
             tail_calls:false,direct:true,result:None,frames:Vec::new(),slots,stack:Vec::new(),
@@ -117,8 +131,9 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
         use Instruction::*;
         // Static per-body maxima are verification facts, not actual global
         // stack usage. Meter each growth before mutating the operand stack.
-        if matches!(&loc.instruction,Push(_)|Load(_)|MakeArray(_,0)|MakeNestedArray(_,0))&&self.stack.len()>=self.limits.stack{
-            return Err(err("operand stack limit exceeded"));
+        if matches!(&loc.instruction,Push(_)|Load(_)|MakeArray(_,0)|MakeNestedArray(_,0)){
+            let next=charge(self.stack.len(),1,self.limits.stack).ok_or_else(||err("operand stack limit exceeded"))?;
+            reserve_len(&mut self.stack,next).map_err(err)?;
         }
         match &loc.instruction{
             Push(v)=>self.stack.push(v.clone()),
@@ -152,7 +167,10 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 let start=self.stack.len().checked_sub(*n).filter(|i|*i>=self.stack_base).ok_or_else(||err("array stack underflow"))?;
                 self.metrics.array_alloc_elements=charge(self.metrics.array_alloc_elements,*n,self.limits.array_alloc_elements).ok_or_else(||err("array allocation budget exhausted"))?;
                 self.metrics.work=charge(self.metrics.work,*n,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
-                let array=ogma_bytecode::Array::from_values(element,self.stack.split_off(start)).map_err(err)?;
+                let mut values=Vec::new();
+                values.try_reserve_exact(*n).map_err(|_|err("array storage capacity exceeded"))?;
+                values.extend(self.stack.drain(start..));
+                let array=ogma_bytecode::Array::from_values(element,values).map_err(err)?;
                 self.stack.push(Value::Array(array));
             }
             Index=>{
@@ -195,6 +213,8 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                     cost=cost.checked_add(bytes).and_then(|n|n.checked_add(elements)).ok_or_else(||err("host work overflow"))?;
                 }
                 self.metrics.work=charge(self.metrics.work,cost,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
+                // A zero-argument call can grow the operand arena.
+                reserve_len(&mut self.stack,start+1).map_err(err)?;
                 self.metrics.host_calls+=1;
                 let value=self.host.call(sig,&self.stack[start..]).map_err(|message|Diagnostic::new(loc.span,format!("host call: {message}")))?;
                 if value.ty()!=sig.result{return Err(err("host return type mismatch"));}
@@ -223,6 +243,11 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 let clear=if tail{self.slots.len()-self.slot_base}else{0};
                 let cost=callee.slots.checked_add(clear).ok_or_else(||err("work budget exhausted"))?;
                 self.metrics.work=charge(self.metrics.work,cost,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
+                reserve_len(&mut self.slots,next_total).map_err(err)?;
+                if !tail{
+                    let next_frames=self.frames.len().checked_add(1).ok_or_else(||err("call depth limit exceeded"))?;
+                    reserve_len(&mut self.frames,next_frames).map_err(err)?;
+                }
                 if tail{self.slots.truncate(next_base);self.metrics.tail_calls+=1;}
                 self.slots.resize(next_total,None);
                 for (i,value) in self.stack.drain(arg_base..).enumerate(){self.slots[next_base+i]=Some(value);}
@@ -283,6 +308,15 @@ mod frame_work_tests{
             Body{name:"entry".into(),params:vec![],result:None,slots:0,code:code(vec![Call(1),Print,Halt])},
             Body{name:"f".into(),params:vec![],result:Some(Type::Int),slots:100,code:code(vec![Push(Value::Int(7)),Return])},
         ],VerifyLimits::default()).unwrap()
+    }
+    #[test]fn execution_arena_reservation_errors_preserve_existing_elements(){
+        let mut values=vec![Value::Int(7)];
+        assert!(reserve_len(&mut values,usize::MAX).is_err());
+        assert_eq!(values,vec![Value::Int(7)]);
+        reserve_len(&mut values,16).unwrap();
+        assert_eq!(values,vec![Value::Int(7)]);assert!(values.capacity()>=16);
+        assert!(local_slots(usize::MAX).is_err());
+        assert_eq!(local_slots(3).unwrap(),vec![None,None,None]);
     }
     #[test]fn ordinary_return_charges_frame_retirement_before_caller_effects(){
         let p=program();let mut out=Vec::new();let mut host=host::Deny;

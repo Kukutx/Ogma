@@ -20,7 +20,10 @@ pub trait OutputSink {
     fn emit(&mut self, value:Value)->Result<(),String>;
 }
 impl OutputSink for Vec<Value>{
-    fn emit(&mut self,value:Value)->Result<(),String>{self.push(value);Ok(())}
+    fn emit(&mut self,value:Value)->Result<(),String>{
+        self.try_reserve(1).map_err(|_|"output storage capacity exceeded".to_owned())?;
+        self.push(value);Ok(())
+    }
 }
 /// Runs with the same limits as the collecting API, but delegates output to the host.
 /// A sink may have side effects even if execution later fails.
