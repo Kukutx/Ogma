@@ -1,4 +1,4 @@
-use std::collections::{HashMap,BTreeSet};
+use std::{collections::{HashMap,BTreeSet},sync::Arc};
 use ogma_diagnostics::{Diagnostic, Span};
 use ogma_syntax::parser::{Expr, ExprKind, Op, Pattern, Stmt, StmtKind, Type, Value};
 
@@ -17,7 +17,18 @@ impl<'a> MatchKey<'a>{
     }
 }
 #[derive(Clone)]
-struct Signature { id: Option<usize>, params: Vec<Type>, result: Type }
+enum Signature {
+    Internal { id:usize,params:Arc<[Type]>,result:Type },
+    External(Arc<ogma_bytecode::HostSignature>),
+}
+impl Signature{
+    fn params(&self)->&[Type]{match self{Self::Internal{params,..}=>params,Self::External(sig)=>&sig.params}}
+    fn result(&self)->Type{match self{Self::Internal{result,..}=>*result,Self::External(sig)=>sig.result}}
+    fn instruction(&self)->Instruction{match self{
+        Self::Internal{id,..}=>Instruction::Call(*id),
+        Self::External(sig)=>Instruction::HostCall(Arc::clone(sig)),
+    }}
+}
 mod ast;
 pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
     ast::validate(stmts)?;
@@ -25,13 +36,15 @@ pub fn compile(stmts: &[Stmt]) -> Result<Program, Diagnostic> {
     let mut declarations = Vec::new();
     for s in stmts {
         if let StmtKind::Function(name, params, result, _) = &s.kind {
-            let signature = Signature { id: Some(declarations.len()+1), params: params.iter().map(|(_,t)|*t).collect(), result:*result };
+            let signature = Signature::Internal { id: declarations.len()+1, params: params.iter().map(|(_,t)|*t).collect::<Vec<_>>().into(), result:*result };
             if signatures.insert(name.clone(),signature).is_some() { return Err(Diagnostic::new(s.span,"duplicate function")); }
             declarations.push(s);
         } else if let StmtKind::External(name,params,result)=&s.kind {
             let mut names=std::collections::HashSet::new();
             if params.iter().any(|(n,_)|!names.insert(n)){return Err(Diagnostic::new(s.span,"duplicate parameter"));}
-            let signature=Signature{id:None,params:params.iter().map(|(_,t)|*t).collect(),result:*result};
+            let host=ogma_bytecode::HostSignature{name:name.clone(),params:params.iter().map(|(_,t)|*t).collect(),result:*result};
+            if !host.valid(){return Err(Diagnostic::new(s.span,"invalid host signature"));}
+            let signature=Signature::External(Arc::new(host));
             if signatures.insert(name.clone(),signature).is_some(){return Err(Diagnostic::new(s.span,"duplicate function"));}
         }
     }
@@ -310,10 +323,9 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Call(name,args) => {
                 let sig=self.signatures.get(name).cloned().ok_or_else(||Diagnostic::new(e.span,format!("unknown function {name}")))?;
-                if args.len()!=sig.params.len() {return Err(Diagnostic::new(e.span,"incorrect argument count"));}
-                for (arg,target) in args.iter().zip(sig.params.iter().copied()) {let actual=self.expr(arg)?; self.coerce(actual,target,arg.span)?;}
-                let instruction=match sig.id{Some(id)=>Call(id),None=>HostCall(std::sync::Arc::new(ogma_bytecode::HostSignature{name:name.clone(),params:sig.params,result:sig.result}))};
-                self.emit(instruction,e.span); sig.result
+                if args.len()!=sig.params().len() {return Err(Diagnostic::new(e.span,"incorrect argument count"));}
+                for (arg,target) in args.iter().zip(sig.params().iter().copied()) {let actual=self.expr(arg)?; self.coerce(actual,target,arg.span)?;}
+                self.emit(sig.instruction(),e.span); sig.result()
             }
             ExprKind::Unary(op, inner) => {
                 let t = self.expr(inner)?;

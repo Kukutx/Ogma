@@ -834,3 +834,22 @@ fn scoped_link_bindings_keep_independent_import_names_and_types(){
     assert!(vm::execute(&partial,1000).is_err());
     assert!(link::link(&main,&libraries,&[Binding{import:"value",library:1,function:1}],limits).is_err());
 }
+
+#[test]
+fn compiler_shares_declared_host_signatures_across_calls_and_bodies(){
+    use ogma::{bytecode::{codec,Instruction,VerifyLimits,HostSignature,Type},vm::{self,Limits,host::Registry}};
+    let p=compile("extern fn echo(n:int)->int; fn f(n:int)->int = echo(n); print(echo(1)); print(f(echo(2)));").unwrap();
+    let calls:Vec<_>=p.bodies().iter().flat_map(|b|&b.code).filter_map(|l|match &l.instruction{
+        Instruction::HostCall(sig)=>Some(sig),_=>None,
+    }).collect();
+    assert_eq!(calls.len(),3);
+    assert!(calls.iter().all(|sig|std::sync::Arc::ptr_eq(calls[0],sig)));
+    let q=codec::decode(&codec::encode(&p).unwrap(),VerifyLimits::default()).unwrap();
+    let mut host=Registry::new();
+    host.register(HostSignature{name:"echo".into(),params:vec![Type::Int],result:Type::Int},|args|Ok(args[0].clone())).unwrap();
+    for program in [&p,&q]{
+        let mut out=Vec::new();
+        vm::execute_with_host(program,Limits::default(),&mut out,&mut host).unwrap();
+        assert_eq!(out,vec![Value::Int(1),Value::Int(2)]);
+    }
+}
