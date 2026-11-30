@@ -78,3 +78,5 @@ Run a bytecode artifact in a separate, time-bounded host-free worker: `ogma exec
 Embedders can invoke an individual verified function through `vm::Session::invoke` or `vm::invoke_with_host`, with typed arguments, resource limits and a separate return value. Module entry is skipped.
 
 On Linux, `ogma exec-limited program.ogmb 5000` additionally enforces OS address-space, CPU, core/file-size and descriptor limits using `/usr/bin/prlimit` (util-linux). It fails on unsupported platforms instead of falling back. This is not a filesystem/network sandbox.
+
+Independent artifacts can be linked with `ogma link main.ogmb linked.ogmb --library math math.ogmb --bind twice math twice`. Bindings are explicit and type-checked; library entry code is not executed. Build/link publish completed files without overwriting existing destinations (requires hard-link support on the output filesystem).

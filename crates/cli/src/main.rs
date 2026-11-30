@@ -1,5 +1,7 @@
 use std::{io::{self, Read, Write}, process::ExitCode};
 mod isolated;
+mod publish;
+mod linking;
 use ogma::bytecode::{Backend, TextBackend, VerifyLimits, codec};
 fn main()->ExitCode{
     match entry(){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");ExitCode::FAILURE}}
@@ -22,7 +24,8 @@ impl ogma::modules::ModuleResolver for DirectoryResolver{
 }
 fn entry()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().skip(1).collect();
-    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|exec|exec-isolated|exec-limited> <file|-> [fuel|output|timeout-ms]")?.as_str();
+    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|exec|exec-isolated|exec-limited> <file|-> [fuel|output|timeout-ms]; ogma link <entry> <output> [--library NAME FILE] [--bind IMPORT NAME FUNCTION]")?.as_str();
+    if command=="link"{return linking::run(&args[1..]);}
     let path=args.get(1).ok_or("missing input path")?;
     if args.len()>3{return Err("unexpected argument".into());}
     if matches!(command,"exec-isolated"|"exec-limited"){
@@ -61,9 +64,7 @@ fn entry()->Result<(),Box<dyn std::error::Error>>{
         "emit" if args.len()==2=>print!("{}",TextBackend.emit(&program)?),
         "run"=>{let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);for value in ogma::vm::execute(&program,fuel).map_err(annotate)?.output{println!("{value}");}},
         "build"|"build-opt"=>{let output=args.get(2).ok_or("missing output module path")?;let artifact=codec::encode(&program)?;
-            // Avoid overwriting an existing file, including the input source.
-            use std::io::Write;
-            std::fs::OpenOptions::new().write(true).create_new(true).open(output)?.write_all(&artifact)?;
+            publish::new_file(std::path::Path::new(output),&artifact)?;
         },
         _=>return Err("unexpected argument".into()),
     }
