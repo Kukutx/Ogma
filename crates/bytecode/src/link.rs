@@ -77,3 +77,71 @@ pub fn link(entry:&Program,libraries:&[Library<'_>],bindings:&[Binding<'_>],limi
     let program=Program::module(bodies,limits).map_err(|e|if mapped{map.annotate(e)}else{e})?;
     if mapped{program.with_source_map(map)}else{Ok(program)}
 }
+
+/// Conservative, structural dependency closure. All instructions in a
+/// retained body count, even dead blocks, because the verifier also checks
+/// their references. Optimize dead control flow first for a tighter result.
+#[derive(Debug)]
+pub struct Reachability{
+    pub bodies:Vec<usize>,
+    pub hosts:Vec<std::sync::Arc<crate::HostSignature>>,
+}
+/// Body zero is always retained; additional roots preserve independently
+/// callable functions. No call graph recursion on the host stack.
+pub fn reachability(program:&Program,roots:&[usize])->Result<Reachability,Diagnostic>{
+    if roots.len()>4096{return Err(error("retained root count exceeded"));}
+    let mut seen=vec![false;program.bodies().len()];
+    let mut pending=Vec::new();
+    // Mark on insertion, not removal, so repeated edges never grow the queue
+    // beyond the number of bodies.
+    for id in std::iter::once(0).chain(roots.iter().copied()){
+        let present=seen.get_mut(id).ok_or_else(||error("invalid retained function"))?;
+        if !*present{*present=true;pending.push(id);}
+    }
+    let mut hosts=BTreeMap::new();
+    while let Some(id)=pending.pop(){
+        for loc in &program.bodies()[id].code{
+            match &loc.instruction{
+                Instruction::Call(target)=>{
+                    if !seen[*target]{seen[*target]=true;pending.push(*target);}
+                }
+                Instruction::HostCall(sig)=>{hosts.entry(sig.name.as_str()).or_insert_with(||sig.clone());}
+                _=>{}
+            }
+        }
+    }
+    Ok(Reachability{bodies:seen.iter().enumerate().filter_map(|(i,b)|b.then_some(i)).collect(),
+        hosts:hosts.into_values().collect()})
+}
+/// Compact the program after computing the dependency closure. The returned
+/// remap is indexed by original body ID; None means removed. The caller
+/// must update any saved direct-invocation IDs. Source maps are preserved.
+pub fn retain(program:&Program,roots:&[usize],limits:VerifyLimits)->Result<(Program,Vec<Option<usize>>),Diagnostic>{
+    let analysis=reachability(program,roots)?;
+    let mut remap=vec![None;program.bodies().len()];
+    for (new,&old) in analysis.bodies.iter().enumerate(){remap[old]=Some(new);}
+    if analysis.bodies.len()==program.bodies().len(){
+        program.check_limits(limits)?;
+        return Ok((program.clone(),remap));
+    }
+    let mut count=0usize;
+    for &id in &analysis.bodies{
+        let body=&program.bodies()[id];
+        count=count.checked_add(body.code.len()).filter(|n|*n<=limits.instructions)
+            .ok_or_else(||error("retained instruction limit exceeded"))?;
+        if body.slots>limits.slots{return Err(error("retained slot limit exceeded"));}
+    }
+    let mut bodies=Vec::with_capacity(analysis.bodies.len());
+    for id in analysis.bodies{
+        let mut body=program.bodies()[id].clone();
+        for loc in &mut body.code{
+            if let Instruction::Call(target)=&mut loc.instruction{
+                *target=remap[*target].ok_or_else(||error("missing retained call target"))?;
+            }
+        }
+        bodies.push(body);
+    }
+    let result=Program::module(bodies,limits)?;
+    let result=match program.source_map(){Some(map)=>result.with_source_map(map.clone())?,None=>result};
+    Ok((result,remap))
+}

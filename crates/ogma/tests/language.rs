@@ -615,3 +615,29 @@ fn separate_bytecode_libraries_link_typed_imports_and_relocate_calls(){
     let unmapped=compile("fn f(n:int)->int = n;").unwrap();
     assert!(link::link(&main,&[Library{namespace:"unmapped",program:&unmapped}],&[],limits).is_err());
 }
+
+#[test]
+fn function_retention_remaps_recursion_and_audits_external_capabilities(){
+    use ogma::{bytecode::{codec,link,VerifyLimits},vm::{self,Limits,host::Deny}};
+    let source="extern fn forbidden()->int; extern fn extra()->int; fn unused()->int = forbidden(); fn a(n:int)->int {if n==0 {return 7;} return b(n-1);} fn b(n:int)->int = a(n); fn exported()->int = extra(); print(a(4));";
+    let p=ogma::compile_named("retain.ogm",source).unwrap();
+    let id=|name:&str|p.bodies().iter().position(|b|b.name==name).unwrap();
+    let limits=VerifyLimits::default();
+    let analysis=link::reachability(&p,&[]).unwrap();
+    assert_eq!(analysis.bodies.len(),3);assert!(analysis.hosts.is_empty());
+    let analysis=link::reachability(&p,&[id("exported")]).unwrap();
+    assert_eq!(analysis.hosts.len(),1);assert_eq!(analysis.hosts[0].name,"extra");
+    let (q,remap)=link::retain(&p,&[],limits).unwrap();
+    assert_eq!(q.bodies().len(),3);assert_eq!(remap[id("unused")],None);
+    assert_eq!(remap[id("exported")],None);assert_eq!(remap[0],Some(0));
+    assert_eq!(vm::execute(&q,1000).unwrap().output,vec![Value::Int(7)]);
+    assert!(q.instruction_count()<p.instruction_count());
+    let q=codec::decode(&codec::encode(&q).unwrap(),limits).unwrap();
+    let result=vm::invoke_with_host(&q,remap[id("a")].unwrap(),&[Value::Int(2)],Limits::default(),&mut Vec::new(),&mut Deny).unwrap();
+    assert_eq!(result,Value::Int(7));
+    assert!(q.source_map().is_some());
+    let (all,_)=link::retain(&p,&[id("unused"),id("exported")],limits).unwrap();
+    assert!(std::ptr::eq(p.bodies(),all.bodies()));
+    assert!(link::retain(&p,&[usize::MAX],limits).is_err());
+    assert!(link::retain(&p,&[],VerifyLimits{instructions:1,..limits}).is_err());
+}
