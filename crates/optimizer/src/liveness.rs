@@ -23,7 +23,7 @@ fn outgoing(graph:&Graph,states:&[Vec<u64>],id:usize,live:&mut[u64],work:&mut us
     }
     Some(())
 }
-fn analyze(body:&Body,work:&mut usize)->Option<(Graph,Vec<Vec<u64>>)> {
+pub(crate) fn analyze(body:&Body,work:&mut usize)->Option<(Graph,Vec<Vec<u64>>)> {
     charge(work,body.code.len())?;
     let graph=Graph::build(&body.code).ok()?;
     let blocks=graph.blocks();let words=body.slots.div_ceil(64);

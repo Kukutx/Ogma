@@ -206,6 +206,10 @@ impl Graph{
         self.dominance_frontiers_with_budget(MAX_DOMINANCE_WORK)
     }
     pub fn dominance_frontiers_with_budget(&self,budget:usize)->Result<Frontiers,Diagnostic>{
+        self.dominance_and_frontiers(budget).map(|(_,f)|f)
+    }
+    /// Return both analyses without repeating the dominator fixed point.
+    pub fn dominance_and_frontiers(&self,budget:usize)->Result<(Dominance,Frontiers),Diagnostic>{
         let d=self.dominance_with_budget(budget)?;
         let mut work=budget.min(MAX_DOMINANCE_WORK);
         let n=self.blocks.len();
@@ -243,7 +247,7 @@ impl Graph{
                 }
             }
         }
-        Ok(Frontiers{entries,reachable})
+        Ok((d,Frontiers{entries,reachable}))
     }
 }
 #[cfg(test)]
