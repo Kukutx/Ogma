@@ -164,11 +164,18 @@ impl Program {
     pub fn max_slots(&self)->usize{self.max_slots}
     pub fn source_map(&self)->Option<&SourceMap>{self.source_map.as_ref()}
     /// Source metadata is optional but must cover every instruction span.
-    pub fn with_source_map(mut self,map:SourceMap)->Result<Self,Diagnostic>{
+    pub fn with_source_map(self,map:SourceMap)->Result<Self,Diagnostic>{
+        let mut work=verify::MAX_WORK;
+        self.with_source_map_with_remaining(map,&mut work)
+    }
+    /// Admit the complete span validation scan before inspecting any spans.
+    /// An already attached identical immutable map needs no further work.
+    pub fn with_source_map_with_remaining(mut self,map:SourceMap,work:&mut usize)->Result<Self,Diagnostic>{
         if self.source_map.as_ref().is_some_and(|old|old.shares_storage(&map)){return Ok(self);}
+        *work=work.checked_sub(self.instructions).ok_or_else(||Diagnostic::new(Span{start:0,end:0},"source map validation work limit exceeded"))?;
         for body in self.bodies.iter(){
             for loc in &body.code{
-                if map.locate(loc.span).is_none(){return Err(Diagnostic::new(loc.span,"instruction span outside source map"));}
+                if !map.covers(loc.span){return Err(Diagnostic::new(loc.span,"instruction span outside source map"));}
             }
         }
         self.source_map=Some(map);Ok(self)
@@ -292,6 +299,22 @@ mod typed_tests{
 #[cfg(test)]
 mod local_type_budget_tests{
     use super::*;
+    #[test]fn map_attachment_charges_coverage_and_reuses_identical_backing(){
+        let p=Program::new(vec![Located{instruction:Instruction::Halt,span:Span{start:0,end:1}}],0,VerifyLimits::default()).unwrap();
+        let mut map=SourceMap::default();map.add("main","x").unwrap();
+        let mut none=0;
+        assert!(p.clone().with_source_map_with_remaining(map.clone(),&mut none).is_err());
+        assert_eq!(none,0);
+        let mut exact=1;
+        let mapped=p.clone().with_source_map_with_remaining(map.clone(),&mut exact).unwrap();
+        assert_eq!(exact,0);
+        assert!(mapped.clone().with_source_map_with_remaining(map,&mut exact).is_ok());
+        let mut invalid=SourceMap::default();invalid.add("empty","").unwrap();
+        let mut exact=1;
+        assert!(mapped.with_source_map_with_remaining(invalid,&mut exact).unwrap_err().message.contains("outside source map"));
+        assert_eq!(exact,0);
+        assert!(p.source_map().is_none());
+    }
     #[test]fn full_verification_shares_metadata_structural_and_dataflow_budget(){
         use Instruction::*;
         let span=Span{start:0,end:0};

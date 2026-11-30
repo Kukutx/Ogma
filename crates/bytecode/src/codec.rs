@@ -201,7 +201,7 @@ fn decode_impl(bytes:&[u8],limits:VerifyLimits,work:&mut usize)->Result<Program,
     }
     if mapped{
         let map=ogma_diagnostics::source_map::SourceMap::decode(&bytes[r.pos..])?;
-        Program::module_with_remaining(bodies,limits,work)?.with_source_map(map)
+        Program::module_with_remaining(bodies,limits,work)?.with_source_map_with_remaining(map,work)
     }else{
         if r.pos!=bytes.len(){return Err(err("trailing module bytes"));}
         Program::module_with_remaining(bodies,limits,work)
@@ -218,6 +218,19 @@ impl Backend for BinaryBackend{
 mod shared_tests{
     use super::*;
     use std::sync::Arc;
+    #[test]fn mapped_decode_includes_span_validation_in_shared_budget(){
+        let limits=VerifyLimits::default();
+        let mut map=ogma_diagnostics::source_map::SourceMap::default();map.add("main","x").unwrap();
+        let p=Program::new(vec![Located{instruction:Instruction::Halt,span:Span{start:0,end:1}}],0,limits).unwrap().with_source_map(map).unwrap();
+        let bytes=encode(&p).unwrap();
+        let mut work=1024;
+        assert!(decode_with_remaining(&bytes,limits,&mut work).is_ok());
+        let cost=1024-work;
+        let mut exact=cost;
+        assert!(decode_with_remaining(&bytes,limits,&mut exact).is_ok());assert_eq!(exact,0);
+        let mut short=cost-1;
+        assert!(decode_with_remaining(&bytes,limits,&mut short).unwrap_err().message.contains("source map validation work"));
+    }
     #[test]fn decode_and_verification_share_exact_remaining_budget(){
         let span=Span{start:0,end:0};
         let limits=VerifyLimits::default();

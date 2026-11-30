@@ -67,12 +67,18 @@ impl SourceMap{
         files.extend(other.files.iter().map(|f|File{name:f.name.clone(),start:f.start+offset,end:f.end+offset,lines:f.lines.clone()}));
         self.next=next;self.bytes=bytes;Ok(offset)
     }
-    /// EOF belongs to its own file. Cross-file spans are invalid.
-    pub fn locate(&self,span:Span)->Option<Location<'_>>{
+    fn covering_file(&self,span:Span)->Option<&File>{
         if span.start>span.end{return None;}
         let index=self.files.partition_point(|f|f.start<=span.start).checked_sub(1)?;
         let file=&self.files[index];
-        if span.end>file.end{return None;}
+        (span.end<=file.end).then_some(file)
+    }
+    /// Validate coverage without looking up line or column information.
+    /// EOF belongs to its own file; cross-file spans are invalid.
+    pub fn covers(&self,span:Span)->bool{self.covering_file(span).is_some()}
+    /// EOF belongs to its own file. Cross-file spans are invalid.
+    pub fn locate(&self,span:Span)->Option<Location<'_>>{
+        let file=self.covering_file(span)?;
         let local=Span{start:span.start-file.start,end:span.end-file.start};
         let line=file.lines.partition_point(|offset|(*offset as usize)<=local.start);
         Some(Location{source:&file.name,span:local,line,byte_column:local.start-file.lines[line-1] as usize+1})
@@ -154,6 +160,18 @@ mod tests{
         assert_eq!(decoded.encode().unwrap(),bytes);
         for n in 0..bytes.len(){assert!(SourceMap::decode(&bytes[..n]).is_err());}
         let mut extra=bytes.clone();extra.push(0);assert!(SourceMap::decode(&extra).is_err());
+    }
+    #[test]fn coverage_agrees_with_location_at_all_small_span_boundaries(){
+        let mut map=SourceMap::default();
+        for (name,source) in [("a","é\n"),("empty",""),("b","x\ny")]{map.add(name,source).unwrap();}
+        for start in 0..12{
+            for end in 0..12{
+                let span=Span{start,end};
+                assert_eq!(map.covers(span),map.locate(span).is_some());
+            }
+        }
+        let empty=SourceMap::default();
+        assert!(!empty.covers(Span{start:0,end:0}));
     }
     #[test]fn append_relocates_and_preserves_original_maps(){
         let mut a=SourceMap::default();a.add("a","x\n").unwrap();

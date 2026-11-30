@@ -78,9 +78,10 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
     }
     if instructions>limits.instructions{return Err(error("linked instruction limit exceeded"));}
     // Admit the retained body table and all instruction planning/rewrite
-    // scans before cloning any code. Mapped output has a final span scan.
+    // scans before cloning any code. The final mapped span scan is
+    // admitted by the same budget at attachment.
     charge(work,count)?;
-    charge(work,instructions.checked_mul(if mapped{3}else{2}).ok_or_else(||error("link work limit exceeded"))?)?;
+    charge(work,instructions.checked_mul(2).ok_or_else(||error("link work limit exceeded"))?)?;
     let mut imports=BTreeMap::<Scope,BTreeMap<&str,(usize,&Body,usize)>>::new();
     let mut import_count=0usize;
     for (scope,binding) in bindings{
@@ -173,7 +174,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
         bodies.push(body);
     }
     let program=Program::module_with_remaining(bodies,limits,work).map_err(|e|if mapped{map.annotate(e)}else{e})?;
-    if mapped{program.with_source_map(map)}else{Ok(program)}
+    if mapped{program.with_source_map_with_remaining(map,work)}else{Ok(program)}
 }
 
 /// Conservative, structural dependency closure. All instructions in a
