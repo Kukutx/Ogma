@@ -692,3 +692,27 @@ fn shared_host_arguments_are_metered_before_each_callback(){
     assert_eq!(out,vec![Value::Int(42),Value::Int(42)]);
     drop(host);assert_eq!(calls,3);
 }
+
+#[test]
+fn dead_store_analysis_preserves_faults_calls_and_loop_carried_values(){
+    use ogma::{bytecode::{codec,VerifyLimits,HostSignature,Type},optimizer::{self,DeadStores},vm::{self,Limits,host::Registry}};
+    let source="extern fn tick()->int; fn f(n:int)->int {let ignored=tick();let mut x=n; x=2;let mut total=0;while x>0 {total=total+x;x=x-1;}return total;} print(f(42));";
+    let p=ogma::compile_named("dead.ogm",source).unwrap();
+    let limits=VerifyLimits::default();
+    let q=optimizer::optimize(&p,&[&DeadStores],limits).unwrap();
+    assert!(q.max_slots()<p.max_slots());
+    let q=codec::decode(&codec::encode(&q).unwrap(),limits).unwrap();
+    let mut calls=0;let mut host=Registry::new();
+    host.register(HostSignature{name:"tick".into(),params:vec![],result:Type::Int},|_|{calls+=1;Ok(Value::Int(999))}).unwrap();
+    let mut out=Vec::new();
+    vm::execute_with_host(&q,Limits::default(),&mut out,&mut host).unwrap();
+    assert_eq!(out,vec![Value::Int(3)]);drop(host);assert_eq!(calls,1);
+    for source in ["let dead=1/0; print(9);","fn f(b:bool)->int {let mut x=1;if b {x=2;}return x;}print(f(true));print(f(false));",
+        "let mut x=0;while x<8 {x=x+1;}print(x);"]{
+        let p=compile(source).unwrap();let q=optimizer::optimize(&p,&[&DeadStores],limits).unwrap();
+        assert_eq!(vm::execute(&p,1000).map(|r|r.output),vm::execute(&q,1000).map(|r|r.output));
+    }
+    let p=compile("let unused=1;print(2);").unwrap();
+    let q=optimizer::optimize(&p,&[&DeadStores],VerifyLimits{slots:0,..limits}).unwrap();
+    assert_eq!(q.slot_count(),0);
+}

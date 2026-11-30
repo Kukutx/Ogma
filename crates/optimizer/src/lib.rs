@@ -3,6 +3,8 @@ use ogma_bytecode::{eval,Body,Instruction,Located,Program,VerifyLimits};
 use ogma_diagnostics::Diagnostic;
 mod propagation;
 pub use propagation::ConstantPropagation;
+mod liveness;
+pub use liveness::DeadStores;
 pub trait Pass {
     fn name(&self)->&str;
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>;
