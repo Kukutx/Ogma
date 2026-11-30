@@ -13,7 +13,7 @@ fn transfer(live:&mut[u64],instruction:&Instruction){
     match instruction{Instruction::Load(i)=>set(live,*i),Instruction::Store(i)=>clear(live,*i),_=>{}}
 }
 fn outgoing(graph:&Graph,states:&[Vec<u64>],id:usize,live:&mut[u64],work:&mut usize)->Option<()>{
-    live.fill(0);charge(work,live.len())?;
+    charge(work,live.len())?;live.fill(0);
     for pc in graph.blocks()[id].successors.into_iter().flatten(){
         // A verified body may contain unreachable fallthrough past its end.
         if let Some(next)=graph.block_at(pc){
@@ -38,6 +38,7 @@ fn analyze_mode(body:&Body,work:&mut usize,reachable_only:bool)->Option<(Graph,V
     let blocks=graph.blocks();let words=body.slots.div_ceil(64);
     let count=blocks.len();
     if count>MAX_WORDS{return None;}
+    charge(work,count)?;
     let active=if reachable_only{
         // Reachability visits each block and at most two outgoing edges.
         charge(work,count.checked_mul(3)?)?;
@@ -46,7 +47,9 @@ fn analyze_mode(body:&Body,work:&mut usize,reachable_only:bool)->Option<(Graph,V
     let active_count=active.iter().filter(|&&a|a).count();
     let cells=active_count.checked_mul(words)?;
     if cells>MAX_WORDS{return None;}
-    charge(work,cells.checked_add(count)?)?;
+    // Account for block-indexed arrays, predecessor traversal and the
+    // reusable transfer scratch before allocating them.
+    charge(work,cells.checked_add(count.checked_mul(4)?)?.checked_add(words)?)?;
     let mut states:Vec<_>=active.iter().map(|&a|if a{vec![0u64;words]}else{Vec::new()}).collect();
     let mut predecessors=vec![Vec::new();count];
     for (id,block) in blocks.iter().enumerate(){
@@ -65,8 +68,8 @@ fn analyze_mode(body:&Body,work:&mut usize,reachable_only:bool)->Option<(Graph,V
         for loc in body.code[block.start..block.end].iter().rev(){transfer(&mut live,&loc.instruction);}
         charge(work,words)?;
         if live!=states[id]{
+            charge(work,words.checked_add(predecessors[id].len())?)?;
             states[id].copy_from_slice(&live);
-            charge(work,predecessors[id].len())?;
             for &pred in &predecessors[id]{
                 if !queued[pred]{queued[pred]=true;pending.push(pred);}
             }
@@ -78,7 +81,9 @@ fn transform(body:&Body,work:&mut usize)->Option<Body>{
     if body.slots==0{return None;}
     let (graph,states)=analyze(body,work)?;
     let blocks=graph.blocks();
-    let mut live=vec![0;body.slots.div_ceil(64)];
+    let words=body.slots.div_ceil(64);
+    charge(work,words.checked_add(body.code.len())?.checked_add(body.slots)?)?;
+    let mut live=vec![0;words];
     // Complete the analysis before modifying any instruction. A budget
     // failure at any point returns None and retains the original body.
     let mut dead=vec![false;body.code.len()];
@@ -99,7 +104,9 @@ fn transform(body:&Body,work:&mut usize)->Option<Body>{
     charge(work,body.slots)?;
     let mut remap=vec![0;body.slots];let mut slots=0;
     for (i,present) in used.into_iter().enumerate(){if present{remap[i]=slots;slots+=1;}}
+    charge(work,body.code.len())?;
     if slots==body.slots&&!dead.iter().any(|d|*d){return None;}
+    charge(work,body.code.len())?;
     let mut result=body.clone();
     for (pc,loc) in result.code.iter_mut().enumerate(){
         if dead[pc]{loc.instruction=Instruction::Pop;}
@@ -136,6 +143,7 @@ fn pack(body:&Body,types:&[Option<ogma_bytecode::Type>],work:&mut usize)->Option
         let interval=&mut intervals[slot];
         *interval=Some(match *interval{Some((a,b))=>(a.min(start),b.max(end)),None=>(start,end)});
     };
+    charge(work,body.slots.div_ceil(64))?;
     let mut live=vec![0;body.slots.div_ceil(64)];
     for (id,block) in graph.blocks().iter().enumerate(){
         outgoing(&graph,&states,id,&mut live,work)?;
@@ -154,15 +162,19 @@ fn pack(body:&Body,types:&[Option<ogma_bytecode::Type>],work:&mut usize)->Option
             if let Instruction::Load(i)|Instruction::Store(i)=body.code[pc].instruction{extend(i,pc,pc);}
         }
     }
+    charge(work,body.slots)?;
     let mut order:Vec<_>=intervals.into_iter().enumerate().skip(body.params.len())
         .filter_map(|(slot,range)|range.map(|(start,end)|(start,end,slot))).collect();
     let log=usize::BITS as usize-order.len().max(1).leading_zeros() as usize;
     charge(work,order.len().checked_mul(log+1)?)?;
     order.sort_unstable();
+    charge(work,body.slots)?;
     let mut remap:Vec<_>=(0..body.slots).collect();
     let mut slots=body.params.len();
     let mut heaps:[BinaryHeap<Reverse<(usize,usize)>>;5*(MAX_ARRAY_RANK as usize+1)]=std::array::from_fn(|_|BinaryHeap::new());
     for (start,end,old) in order{
+        // At most one heap pop and one push per interval.
+        charge(work,2*log+1)?;
         let physical=if let Some(ty)=types[old]{
             let (base,rank)=ty.base_rank();
             let class=rank as usize*5+match base{Scalar::Int=>0,Scalar::Float=>1,Scalar::Bool=>2,Scalar::Char=>3,Scalar::String=>4};
@@ -179,6 +191,7 @@ fn pack(body:&Body,types:&[Option<ogma_bytecode::Type>],work:&mut usize)->Option
         remap[old]=physical;
     }
     if slots>=body.slots{return None;}
+    charge(work,body.code.len())?;
     let mut result=body.clone();
     for loc in &mut result.code{
         if let Instruction::Load(i)|Instruction::Store(i)=&mut loc.instruction{*i=remap[*i];}
@@ -215,6 +228,36 @@ mod tests{
     use super::*;
     use ogma_bytecode::{Located,Value};
     use ogma_diagnostics::Span;
+    #[test]fn liveness_and_rewrite_charge_before_touching_scratch_or_copying(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let p=Program::new(vec![loc(Instruction::Push(Value::Int(1))),loc(Instruction::Store(0)),loc(Instruction::Halt)],64,VerifyLimits::default()).unwrap();
+        let body=&p.bodies()[0];
+        let graph=Graph::build(&body.code).unwrap();
+        let mut live=[u64::MAX];
+        assert!(outgoing(&graph,&[vec![0]],0,&mut live,&mut 0).is_none());
+        assert_eq!(live,[u64::MAX]);
+        let mut work=MAX_WORK;
+        analyze(body,&mut work).unwrap();
+        let analysis=MAX_WORK-work;
+        let mut short=analysis;
+        assert!(transform(body,&mut short).is_none());
+        let mut full=MAX_WORK;
+        let result=transform(body,&mut full).unwrap();
+        assert_eq!(result.slots,0);
+        let consumed=MAX_WORK-full;
+        let mut exact=consumed;
+        assert!(transform(body,&mut exact).is_some());assert_eq!(exact,0);
+        let mut one_short=consumed-1;
+        assert!(transform(body,&mut one_short).is_none());
+        let types=p.local_types(0).unwrap();
+        let mut full=MAX_WORK;
+        let result=pack(body,&types,&mut full).unwrap();assert_eq!(result.slots,1);
+        let consumed=MAX_WORK-full;
+        let mut exact=consumed;
+        assert!(pack(body,&types,&mut exact).is_some());assert_eq!(exact,0);
+        let mut one_short=consumed-1;
+        assert!(pack(body,&types,&mut one_short).is_none());
+    }
     #[test]fn exhausted_analysis_keeps_original_body(){
         let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
         let p=Program::new(vec![loc(Instruction::Push(Value::Int(1))),loc(Instruction::Store(0)),loc(Instruction::Halt)],1,VerifyLimits::default()).unwrap();
