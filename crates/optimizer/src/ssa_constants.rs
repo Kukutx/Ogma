@@ -272,6 +272,19 @@ mod tests{
     fn program(code:Vec<Instruction>,slots:usize)->Program{
         Program::new(code.into_iter().map(|instruction|Located{instruction,span:Span{start:0,end:0}}).collect(),slots,VerifyLimits::default()).unwrap()
     }
+    #[test]fn unreachable_blocks_do_not_starve_sparse_propagation(){
+        use Instruction::*;
+        let dead=600usize;
+        let mut code=vec![Jump(dead+1)];
+        code.extend((0..dead).map(|_|Halt));
+        code.extend([Push(Value::Int(42)),Store(0),Load(0),Print,Halt]);
+        let p=program(code,65_536);
+        for pass in [&SsaConstants as &dyn Pass,&SsaConditionalConstants]{
+            let q=pass.transform(&p,VerifyLimits::default()).unwrap();
+            assert!(matches!(q.instructions()[dead+3].instruction,Push(Value::Int(42))));
+            assert_eq!(q.instructions().len(),p.instructions().len());
+        }
+    }
     #[test]fn conditional_merges_ignore_only_proven_unexecutable_edges(){
         use Instruction::*;
         let p=program(vec![Push(Value::Bool(true)),JumpFalse(4),Push(Value::Int(7)),Jump(5),Push(Value::Int(9)),

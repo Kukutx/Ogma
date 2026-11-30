@@ -68,7 +68,7 @@ pub(crate) fn build_with_graph(program:&Program,body_id:usize,budget:usize)->Res
         let graph=Graph::build(&body.code)?;
         return Ok((LocalSsa{versions:Vec::new(),phis:Vec::new(),accesses:Vec::new()},graph));
     }
-    let (graph,live)=crate::liveness::analyze(body,&mut work).ok_or_else(||error("local SSA liveness limit exceeded"))?;
+    let (graph,live)=crate::liveness::analyze_reachable(body,&mut work).ok_or_else(||error("local SSA liveness limit exceeded"))?;
     let (dom,frontiers)=graph.dominance_and_frontiers(budget)?;
     let blocks=graph.blocks();let n=blocks.len();
     charge(&mut work,n)?;
@@ -198,6 +198,28 @@ mod tests{
         assert!(ssa.versions.is_empty()&&ssa.phis.is_empty()&&ssa.accesses.is_empty());
         assert_eq!(graph.blocks().len(),3);
         assert!(build_with_budget(&p,0,2).is_err());
+    }
+    #[test]fn unreachable_blocks_do_not_consume_dense_liveness_capacity(){
+        use Instruction::*;
+        let dead=600usize;
+        let mut ops=vec![Jump(dead+1)];
+        ops.extend((0..dead).map(|_|Halt));
+        ops.extend([Push(Value::Int(42)),Store(0),Load(0),Print,Halt]);
+        let p=Program::new(code(ops),65_536,VerifyLimits::default()).unwrap();
+        let body=&p.bodies()[0];
+        let mut work=MAX_WORK;
+        assert!(crate::liveness::analyze(body,&mut work).is_none());
+        let mut work=MAX_WORK;
+        let (graph,live)=crate::liveness::analyze_reachable(body,&mut work).unwrap();
+        assert_eq!(graph.blocks().len(),dead+2);
+        assert_eq!(live.iter().filter(|bits|!bits.is_empty()).count(),2);
+        let s=build(&p,0).unwrap();
+        assert!(s.phis.is_empty());
+        assert_eq!(s.versions.len(),1);
+        assert_eq!(s.accesses.len(),2);
+        assert_eq!(s.accesses[0].value,s.accesses[1].value);
+        assert_eq!(s.accesses[1].pc,dead+3);
+        assert!(build_with_budget(&p,0,1).is_err());
     }
     #[test]fn diamond_merges_live_locals_but_not_dead_definitions(){
         use Instruction::*;

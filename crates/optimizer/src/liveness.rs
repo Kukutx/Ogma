@@ -24,22 +24,39 @@ fn outgoing(graph:&Graph,states:&[Vec<u64>],id:usize,live:&mut[u64],work:&mut us
     Some(())
 }
 pub(crate) fn analyze(body:&Body,work:&mut usize)->Option<(Graph,Vec<Vec<u64>>)> {
+    analyze_mode(body,work,false)
+}
+/// SSA only describes reachable instructions. Preserve original block IDs,
+/// but do not allocate liveness bitsets or schedule dead blocks for it.
+/// Rewriting passes still analyze all blocks for their structural contracts.
+pub(crate) fn analyze_reachable(body:&Body,work:&mut usize)->Option<(Graph,Vec<Vec<u64>>)> {
+    analyze_mode(body,work,true)
+}
+fn analyze_mode(body:&Body,work:&mut usize,reachable_only:bool)->Option<(Graph,Vec<Vec<u64>>)> {
     charge(work,body.code.len())?;
     let graph=Graph::build(&body.code).ok()?;
     let blocks=graph.blocks();let words=body.slots.div_ceil(64);
     let count=blocks.len();
-    let cells=count.checked_mul(words)?;
-    if cells>MAX_WORDS||count>MAX_WORDS{return None;}
+    if count>MAX_WORDS{return None;}
+    let active=if reachable_only{
+        // Reachability visits each block and at most two outgoing edges.
+        charge(work,count.checked_mul(3)?)?;
+        graph.reachable().ok()?
+    }else{vec![true;count]};
+    let active_count=active.iter().filter(|&&a|a).count();
+    let cells=active_count.checked_mul(words)?;
+    if cells>MAX_WORDS{return None;}
     charge(work,cells.checked_add(count)?)?;
-    let mut states=vec![vec![0u64;words];count];
+    let mut states:Vec<_>=active.iter().map(|&a|if a{vec![0u64;words]}else{Vec::new()}).collect();
     let mut predecessors=vec![Vec::new();count];
     for (id,block) in blocks.iter().enumerate(){
+        if !active[id]{continue;}
         for pc in block.successors.into_iter().flatten(){
             if let Some(next)=graph.block_at(pc){predecessors[next].push(id);}
         }
     }
-    let mut pending:Vec<_>=(0..count).collect();
-    let mut queued=vec![true;count];let mut live=vec![0;words];
+    let mut pending:Vec<_>=active.iter().enumerate().filter_map(|(id,&a)|a.then_some(id)).collect();
+    let mut queued=active;let mut live=vec![0;words];
     while let Some(id)=pending.pop(){
         queued[id]=false;
         outgoing(&graph,&states,id,&mut live,work)?;
