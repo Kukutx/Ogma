@@ -76,3 +76,5 @@ Disjoint lexical scopes and completed range/match temporaries reuse local slots 
 Run a bytecode artifact in a separate, time-bounded host-free worker: `ogma exec-isolated program.ogmb 5000`. The worker retains VM resource limits; this is process isolation, not an OS sandbox.
 
 Embedders can invoke an individual verified function through `vm::Session::invoke` or `vm::invoke_with_host`, with typed arguments, resource limits and a separate return value. Module entry is skipped.
+
+On Linux, `ogma exec-limited program.ogmb 5000` additionally enforces OS address-space, CPU, core/file-size and descriptor limits using `/usr/bin/prlimit` (util-linux). It fails on unsupported platforms instead of falling back. This is not a filesystem/network sandbox.

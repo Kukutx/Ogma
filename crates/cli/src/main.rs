@@ -22,13 +22,14 @@ impl ogma::modules::ModuleResolver for DirectoryResolver{
 }
 fn entry()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().skip(1).collect();
-    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|exec|exec-isolated> <file|-> [fuel|output|timeout-ms]")?.as_str();
+    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|exec|exec-isolated|exec-limited> <file|-> [fuel|output|timeout-ms]")?.as_str();
     let path=args.get(1).ok_or("missing input path")?;
     if args.len()>3{return Err("unexpected argument".into());}
-    if command=="exec-isolated"{
+    if matches!(command,"exec-isolated"|"exec-limited"){
+        let mode=if command=="exec-limited"{isolated::Mode::Limited}else{isolated::Mode::Portable};
         let timeout=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(5000);
         let artifact=read(path,codec::MAX_MODULE_BYTES)?;
-        let output=isolated::execute(artifact,timeout)?;
+        let output=isolated::execute(artifact,timeout,mode)?;
         io::stdout().lock().write_all(&output)?;
         return Ok(());
     }
