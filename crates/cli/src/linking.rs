@@ -4,10 +4,12 @@ use std::collections::{BTreeMap,BTreeSet};
 type Error=Box<dyn std::error::Error>;
 const MAX_INPUT:usize=64*1024*1024;
 const MAX_LIBRARIES:usize=128;
-fn load(path:&str,remaining:&mut usize)->Result<Program,Error>{
+// One operation-wide allowance, independent of the encoded input cap.
+const MAX_OPERATION_WORK:usize=256*1024*1024;
+fn load(path:&str,remaining:&mut usize,work:&mut usize)->Result<Program,Error>{
     let bytes=crate::read(path,(*remaining).min(codec::MAX_MODULE_BYTES))?;
     *remaining-=bytes.len();
-    Ok(codec::decode(&bytes,VerifyLimits::default())?)
+    Ok(codec::decode_with_remaining(&bytes,VerifyLimits::default(),work)?)
 }
 pub fn run(args:&[String])->Result<(),Error>{
     if args.len()<2{return Err("usage: ogma link ENTRY OUTPUT [--library NAME FILE] [--bind IMPORT NAME FUNCTION | --bind-from FROM IMPORT NAME FUNCTION]".into());}
@@ -56,12 +58,13 @@ pub fn run(args:&[String])->Result<(),Error>{
         if !imports.insert((from,import)){return Err("duplicate import binding".into());}
     }
     let mut remaining=MAX_INPUT;
-    let entry=load(&args[0],&mut remaining)?;
+    let mut work=MAX_OPERATION_WORK;
+    let entry=load(&args[0],&mut remaining,&mut work)?;
     let mut modules=Vec::with_capacity(specs.len());
     let mut indices=BTreeMap::new();
     for (name,path) in specs{
         indices.insert(name,modules.len());
-        modules.push((name,load(path,&mut remaining)?));
+        modules.push((name,load(path,&mut remaining,&mut work)?));
     }
     let libraries:Vec<_>=modules.iter().map(|(name,program)|Library{namespace:name,program}).collect();
     let resolve=|name:&str,function:&str|->Result<(usize,usize),Error>{
@@ -78,7 +81,7 @@ pub fn run(args:&[String])->Result<(),Error>{
             let (library,id)=resolve(name,function)?;
             bindings.push(Binding{import,library,function:id});
         }
-        link::link(&entry,&libraries,&bindings,limits)?
+        link::link_with_remaining(&entry,&libraries,&bindings,limits,&mut work)?
     }else{
         let mut bindings=Vec::with_capacity(scoped.len());
         for (from,import,name,function) in scoped{
@@ -88,7 +91,7 @@ pub fn run(args:&[String])->Result<(),Error>{
             let (library,id)=resolve(name,function)?;
             bindings.push(ScopedBinding{importer,binding:Binding{import,library,function:id}});
         }
-        link::link_scoped(&entry,&libraries,&bindings,limits)?
+        link::link_scoped_with_remaining(&entry,&libraries,&bindings,limits,&mut work)?
     };
     let artifact=codec::encode(&result)?;
     crate::publish::new_file(std::path::Path::new(&args[1]),&artifact)?;

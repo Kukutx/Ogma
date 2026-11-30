@@ -15,6 +15,11 @@ pub struct ScopedBinding<'a>{pub importer:Importer,pub binding:Binding<'a>}
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 enum Scope{Global,Local(Importer)}
 fn error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
+const MAX_LINK_WORK:usize=128*1024*1024;
+fn charge(work:&mut usize,n:usize)->Result<(),Diagnostic>{
+    *work=work.checked_sub(n).ok_or_else(||error("link work limit exceeded"))?;
+    Ok(())
+}
 /// Namespace prefix accepted by the linker and its command-line adapter.
 pub fn valid_namespace(s:&str)->bool{
     let mut bytes=s.bytes();
@@ -25,18 +30,37 @@ pub fn valid_namespace(s:&str)->bool{
 /// linked result is reverified, preserving the original artifact format.
 /// All inputs must either have source maps or all omit them.
 pub fn link(entry:&Program,libraries:&[Library<'_>],bindings:&[Binding<'_>],limits:VerifyLimits)->Result<Program,Diagnostic>{
+    let mut work=MAX_LINK_WORK;
+    link_with_remaining(entry,libraries,bindings,limits,&mut work)
+}
+/// Share link planning, relocation and verification work with other calls.
+pub fn link_with_remaining(entry:&Program,libraries:&[Library<'_>],bindings:&[Binding<'_>],limits:VerifyLimits,remaining:&mut usize)->Result<Program,Diagnostic>{
     if bindings.len()>4096{return Err(error("link metadata capacity exceeded"));}
-    link_impl(entry,libraries,bindings.iter().map(|b|(Scope::Global,b)),false,limits)
+    let allowance=(*remaining).min(MAX_LINK_WORK);
+    let mut work=allowance;
+    let result=link_impl(entry,libraries,bindings.iter().map(|b|(Scope::Global,b)),false,limits,&mut work);
+    *remaining-=allowance-work;
+    result
 }
 /// Bind each input artifact independently. Identical import names in two
 /// artifacts may resolve to different functions, even with different types.
 /// Unbound imports retain their original host capability identity.
 pub fn link_scoped(entry:&Program,libraries:&[Library<'_>],bindings:&[ScopedBinding<'_>],limits:VerifyLimits)->Result<Program,Diagnostic>{
-    if bindings.len()>4096{return Err(error("link metadata capacity exceeded"));}
-    link_impl(entry,libraries,bindings.iter().map(|b|(Scope::Local(b.importer),&b.binding)),true,limits)
+    let mut work=MAX_LINK_WORK;
+    link_scoped_with_remaining(entry,libraries,bindings,limits,&mut work)
 }
-fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterator<Item=(Scope,&'b Binding<'a>)>,scoped:bool,limits:VerifyLimits)->Result<Program,Diagnostic> where 'a:'b{
+/// Scoped equivalent of link_with_remaining.
+pub fn link_scoped_with_remaining(entry:&Program,libraries:&[Library<'_>],bindings:&[ScopedBinding<'_>],limits:VerifyLimits,remaining:&mut usize)->Result<Program,Diagnostic>{
+    if bindings.len()>4096{return Err(error("link metadata capacity exceeded"));}
+    let allowance=(*remaining).min(MAX_LINK_WORK);
+    let mut work=allowance;
+    let result=link_impl(entry,libraries,bindings.iter().map(|b|(Scope::Local(b.importer),&b.binding)),true,limits,&mut work);
+    *remaining-=allowance-work;
+    result
+}
+fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterator<Item=(Scope,&'b Binding<'a>)>,scoped:bool,limits:VerifyLimits,work:&mut usize)->Result<Program,Diagnostic> where 'a:'b{
     if libraries.len()>4095{return Err(error("link metadata capacity exceeded"));}
+    charge(work,libraries.len())?;
     let mapped=entry.source_map().is_some();
     let mut names=BTreeSet::new();
     let mut namespaces=BTreeSet::new();
@@ -45,6 +69,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
     let mut instructions=entry.instruction_count();
     for lib in libraries{
         if !valid_namespace(lib.namespace)||!namespaces.insert(lib.namespace){return Err(error("invalid or duplicate library namespace"));}
+        charge(work,lib.namespace.len())?;
         if lib.program.source_map().is_some()!=mapped{return Err(error("cannot link mixed mapped and unmapped modules"));}
         bases.push(count-1);
         count=count.checked_add(lib.program.bodies().len()-1).filter(|n|*n<=4096).ok_or_else(||error("linked body limit exceeded"))?;
@@ -52,10 +77,15 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
             .filter(|n|*n<=limits.instructions).ok_or_else(||error("linked instruction limit exceeded"))?;
     }
     if instructions>limits.instructions{return Err(error("linked instruction limit exceeded"));}
+    // Admit the retained body table and all instruction planning/rewrite
+    // scans before cloning any code. Mapped output has a final span scan.
+    charge(work,count)?;
+    charge(work,instructions.checked_mul(if mapped{3}else{2}).ok_or_else(||error("link work limit exceeded"))?)?;
     let mut imports=BTreeMap::<Scope,BTreeMap<&str,(usize,&Body,usize)>>::new();
     let mut import_count=0usize;
     for (scope,binding) in bindings{
         if !crate::HostSignature::valid_name(binding.import){return Err(error("invalid import binding name"));}
+        charge(work,binding.import.len()+1)?;
         if matches!(scope,Scope::Local(Importer::Library(i)) if i>=libraries.len()){return Err(error("invalid binding importer"));}
         let lib=libraries.get(binding.library).ok_or_else(||error("invalid binding library"))?;
         let body=lib.program.bodies().get(binding.function).filter(|b|b.result.is_some()).ok_or_else(||error("invalid binding function"))?;
@@ -75,10 +105,15 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
         .chain(libraries.iter().enumerate().map(|(i,lib)|(lib.program,lib.namespace,bases[i],1,Importer::Library(i))));
     for (program,namespace,base,skip,importer) in inputs{
         let scope=if scoped{Scope::Local(importer)}else{Scope::Global};
-        let offset=match program.source_map(){Some(source)=>map.append_map(source)?,None=>0};
+        let offset=match program.source_map(){
+            Some(source)=>{charge(work,source.encoded_len()?)?;map.append_map(source)?},
+            None=>0,
+        };
         for original in program.bodies().iter().skip(skip){
+            let name_len=original.name.len()+if namespace.is_empty(){0}else{namespace.len()+1};
+            if name_len>4096{return Err(error("linked body name limit exceeded"));}
+            charge(work,name_len)?;
             let name=if namespace.is_empty(){original.name.clone()}else{format!("{namespace}.{}",original.name)};
-            if name.len()>4096{return Err(error("linked body name limit exceeded"));}
             if !names.insert(name.clone()){return Err(error("duplicate linked body name"));}
             if original.slots>limits.slots{return Err(error("linked slot limit exceeded"));}
             for loc in &original.code{
@@ -96,6 +131,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
                             .ok_or_else(||at("string constant limit exceeded"))?;
                     }
                     Instruction::HostCall(sig)=>{
+                        charge(work,sig.name.len()+sig.params.len()+1)?;
                         if let Some((_,target,index))=imports.get(&scope).and_then(|names|names.get(sig.name.as_str())){
                             if sig.params!=target.params||Some(sig.result)!=target.result{
                                 return Err(at("linked import signature mismatch"));
@@ -136,7 +172,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
         }
         bodies.push(body);
     }
-    let program=Program::module(bodies,limits).map_err(|e|if mapped{map.annotate(e)}else{e})?;
+    let program=Program::module_with_remaining(bodies,limits,work).map_err(|e|if mapped{map.annotate(e)}else{e})?;
     if mapped{program.with_source_map(map)}else{Ok(program)}
 }
 
@@ -240,6 +276,35 @@ mod dependency_cache_tests{
     use super::*;
     use crate::{Located,Type,Value,HostSignature};
     use std::sync::Arc;
+    #[test]fn link_planning_and_verification_share_remaining_allowance(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let limits=VerifyLimits::default();
+        let sig=Arc::new(HostSignature{name:"f".into(),params:vec![],result:Type::Int});
+        let entry=Program::new(vec![loc(Instruction::HostCall(sig)),loc(Instruction::Pop),loc(Instruction::Halt)],0,limits).unwrap();
+        let lib=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:0,code:vec![loc(Instruction::Halt)]},
+            Body{name:"f".into(),params:vec![],result:Some(Type::Int),slots:0,code:vec![loc(Instruction::Push(Value::Int(7))),loc(Instruction::Return)]},
+        ],limits).unwrap();
+        let libs=[Library{namespace:"lib",program:&lib}];
+        let bindings=[Binding{import:"f",library:0,function:1}];
+        let mut work=1000;
+        let expected=link_with_remaining(&entry,&libs,&bindings,limits,&mut work).unwrap();
+        let cost=1000-work;
+        let mut exact=cost*2;
+        for _ in 0..2{
+            let result=link_with_remaining(&entry,&libs,&bindings,limits,&mut exact).unwrap();
+            assert_eq!(crate::codec::encode(&result).unwrap(),crate::codec::encode(&expected).unwrap());
+        }
+        assert_eq!(exact,0);
+        let mut short=cost-1;
+        assert!(link_with_remaining(&entry,&libs,&bindings,limits,&mut short).is_err());
+        let mut planning=1;
+        assert!(link_with_remaining(&entry,&libs,&bindings,limits,&mut planning).unwrap_err().message.contains("link work"));
+        let scoped=[ScopedBinding{importer:Importer::Entry,binding:Binding{import:"f",library:0,function:1}}];
+        let mut exact=cost;
+        assert!(link_scoped_with_remaining(&entry,&libs,&scoped,limits,&mut exact).is_ok());
+        assert_eq!(exact,0);
+    }
     #[test]fn invalid_import_names_are_rejected_at_public_link_boundary(){
         let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
         let limits=VerifyLimits::default();
