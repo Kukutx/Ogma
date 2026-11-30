@@ -2,6 +2,7 @@ pub mod codec;
 pub mod eval;
 pub mod types;
 pub mod cfg;
+pub mod link;
 mod verify;
 use ogma_diagnostics::{Diagnostic, Span, source_map::SourceMap};
 pub use ogma_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS, MAX_ARRAY_RANK, MAX_LOGICAL_ARRAY_ELEMENTS};

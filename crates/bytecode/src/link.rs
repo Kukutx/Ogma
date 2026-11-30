@@ -1,0 +1,79 @@
+//! Static linking of independently verified bytecode modules.
+//! Host calls become internal calls only through explicit exact-type bindings.
+use crate::{Body,Instruction,Program,VerifyLimits};
+use ogma_diagnostics::{Diagnostic,Span,source_map::SourceMap};
+use std::collections::{BTreeMap,BTreeSet};
+pub struct Library<'a>{pub namespace:&'a str,pub program:&'a Program}
+/// The import is a complete host capability name, not an implicit name match.
+/// Function IDs are local to the selected library. Body zero is not callable.
+pub struct Binding<'a>{pub import:&'a str,pub library:usize,pub function:usize}
+fn error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
+fn identifier(s:&str)->bool{
+    let mut bytes=s.bytes();
+    s.len()<=256&&bytes.next().is_some_and(|b|b.is_ascii_alphabetic()||b==b'_')&&bytes.all(|b|b.is_ascii_alphanumeric()||b==b'_')
+}
+/// Libraries contribute only function bodies; their entry code is never run.
+/// Unbound host calls remain explicit external capabilities. The complete
+/// linked result is reverified, preserving the original artifact format.
+/// All inputs must either have source maps or all omit them.
+pub fn link(entry:&Program,libraries:&[Library<'_>],bindings:&[Binding<'_>],limits:VerifyLimits)->Result<Program,Diagnostic>{
+    if libraries.len()>4095||bindings.len()>4096{return Err(error("link metadata capacity exceeded"));}
+    let mapped=entry.source_map().is_some();
+    let mut names=BTreeSet::new();
+    let mut namespaces=BTreeSet::new();
+    let mut bases=Vec::with_capacity(libraries.len());
+    let mut count=entry.bodies().len();
+    let mut instructions=entry.instruction_count();
+    for lib in libraries{
+        if !identifier(lib.namespace)||!namespaces.insert(lib.namespace){return Err(error("invalid or duplicate library namespace"));}
+        if lib.program.source_map().is_some()!=mapped{return Err(error("cannot link mixed mapped and unmapped modules"));}
+        bases.push(count-1);
+        count=count.checked_add(lib.program.bodies().len()-1).filter(|n|*n<=4096).ok_or_else(||error("linked body limit exceeded"))?;
+        instructions=instructions.checked_add(lib.program.instruction_count()-lib.program.instructions().len())
+            .filter(|n|*n<=limits.instructions).ok_or_else(||error("linked instruction limit exceeded"))?;
+    }
+    if instructions>limits.instructions{return Err(error("linked instruction limit exceeded"));}
+    let mut imports=BTreeMap::new();
+    for binding in bindings{
+        let lib=libraries.get(binding.library).ok_or_else(||error("invalid binding library"))?;
+        let body=lib.program.bodies().get(binding.function).filter(|b|b.result.is_some()).ok_or_else(||error("invalid binding function"))?;
+        if imports.insert(binding.import,(bases[binding.library]+binding.function,body)).is_some(){return Err(error("duplicate import binding"));}
+    }
+    let mut used=BTreeSet::new();
+    let mut map=SourceMap::default();
+    let mut bodies=Vec::with_capacity(count);
+    let mut append=|program:&Program,namespace:&str,base:usize,skip:usize|->Result<(),Diagnostic>{
+        let offset=match program.source_map(){Some(source)=>map.append_map(source)?,None=>0};
+        for original in program.bodies().iter().skip(skip){
+            let mut body:Body=original.clone();
+            if !namespace.is_empty(){body.name=format!("{namespace}.{}",body.name);}
+            if !names.insert(body.name.clone()){return Err(error("duplicate linked body name"));}
+            if body.slots>limits.slots{return Err(error("linked slot limit exceeded"));}
+            for loc in &mut body.code{
+                loc.span.start=loc.span.start.checked_add(offset).ok_or_else(||error("linked source offset overflow"))?;
+                loc.span.end=loc.span.end.checked_add(offset).ok_or_else(||error("linked source offset overflow"))?;
+                match &loc.instruction{
+                    Instruction::Call(id)=>loc.instruction=Instruction::Call(base+*id),
+                    Instruction::HostCall(sig)=>{
+                        if let Some((id,target))=imports.get(sig.name.as_str()){
+                            if sig.params!=target.params||Some(sig.result)!=target.result{
+                                let e=Diagnostic::new(loc.span,"linked import signature mismatch");
+                                return Err(if mapped{map.annotate(e)}else{e});
+                            }
+                            used.insert(sig.name.to_string());
+                            loc.instruction=Instruction::Call(*id);
+                        }
+                    }
+                    _=>{}
+                }
+            }
+            bodies.push(body);
+        }
+        Ok(())
+    };
+    append(entry,"",0,0)?;
+    for (i,lib) in libraries.iter().enumerate(){append(lib.program,lib.namespace,bases[i],1)?;}
+    if used.len()!=imports.len(){return Err(error("unused import binding"));}
+    let program=Program::module(bodies,limits).map_err(|e|if mapped{map.annotate(e)}else{e})?;
+    if mapped{program.with_source_map(map)}else{Ok(program)}
+}

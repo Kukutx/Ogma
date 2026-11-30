@@ -584,3 +584,34 @@ fn direct_function_invocation_is_typed_bounded_and_skips_module_entry(){
     let mut s=Session::invoke(&p,id("inc"),&[Value::Int(1)],Limits::default(),&mut out,&mut host).unwrap();
     assert!(s.cancel());assert!(s.result().is_none());
 }
+
+#[test]
+fn separate_bytecode_libraries_link_typed_imports_and_relocate_calls(){
+    use ogma::{bytecode::{codec,VerifyLimits,link::{self,Library,Binding}},vm};
+    let limits=VerifyLimits::default();
+    let decode=|name,source|codec::decode(&codec::encode(&ogma::compile_named(name,source).unwrap()).unwrap(),limits).unwrap();
+    let main=decode("main.ogm","extern fn twice(n:int)->int; print(twice(20));");
+    let lib=decode("math.ogm","print(999); extern fn increment(n:int)->int; fn helper(n:int)->int = increment(n); fn twice(n:int)->int = helper(n)+helper(n);");
+    let dep=decode("base.ogm","fn inc(n:int)->int = n+1;");
+    let libraries=[Library{namespace:"math",program:&lib},Library{namespace:"base",program:&dep}];
+    let id=|p:&ogma::bytecode::Program,name:&str|p.bodies().iter().position(|b|b.name==name).unwrap();
+    let bindings=[Binding{import:"twice",library:0,function:id(&lib,"twice")},Binding{import:"increment",library:1,function:id(&dep,"inc")}];
+    let linked=link::link(&main,&libraries,&bindings,limits).unwrap();
+    assert_eq!(vm::execute(&linked,1000).unwrap().output,vec![Value::Int(42)]);
+    let optimized=ogma::optimizer::optimize_default(&linked,limits).unwrap();
+    let encoded=codec::encode(&optimized).unwrap();
+    assert_eq!(vm::execute(&codec::decode(&encoded,limits).unwrap(),1000).unwrap().output,vec![Value::Int(42)]);
+    assert_eq!(codec::encode(&link::link(&main,&libraries,&bindings,limits).unwrap()).unwrap(),codec::encode(&linked).unwrap());
+    assert!(link::link(&main,&libraries,&[Binding{import:"missing",library:0,function:1}],limits).is_err());
+    assert!(link::link(&main,&libraries,&[Binding{import:"twice",library:0,function:0}],limits).is_err());
+    assert!(link::link(&main,&libraries,&bindings,VerifyLimits{instructions:1,..limits}).is_err());
+    assert!(vm::execute(&link::link(&main,&libraries,&[],limits).unwrap(),1000).is_err());
+    let wrong=decode("wrong.ogm","fn f(n:bool)->int = 1;");
+    assert!(link::link(&main,&[Library{namespace:"wrong",program:&wrong}],&[Binding{import:"twice",library:0,function:1}],limits).unwrap_err().message.contains("signature"));
+    let bad=decode("fault.ogm","fn f(n:int)->int = n/0;");
+    let linked=link::link(&main,&[Library{namespace:"bad",program:&bad}],&[Binding{import:"twice",library:0,function:1}],limits).unwrap();
+    let e=vm::execute(&linked,1000).unwrap_err();
+    assert_eq!(linked.source_map().unwrap().locate(e.span).unwrap().source,"fault.ogm");
+    let unmapped=compile("fn f(n:int)->int = n;").unwrap();
+    assert!(link::link(&main,&[Library{namespace:"unmapped",program:&unmapped}],&[],limits).is_err());
+}

@@ -45,6 +45,23 @@ impl SourceMap{
         lines.extend(source.bytes().enumerate().filter_map(|(i,b)|(b==b'\n').then_some((i+1) as u32)));
         self.append(name,source.len(),lines)
     }
+    /// Append another validated map without reconstructing the source text.
+    /// Returned offset relocates every span in the appended map. Preflight
+    /// all limits before modifying either storage or accounting.
+    pub fn append_map(&mut self,other:&Self)->Result<usize,Diagnostic>{
+        let offset=self.next;
+        if other.files.is_empty(){return Ok(offset);}
+        let count=self.files.len().checked_add(other.files.len()).filter(|n|*n<=MAX_FILES)
+            .ok_or_else(||error("source map file count exceeded"))?;
+        let bytes=self.bytes.checked_add(other.bytes).filter(|n|*n<=MAX_MAP_BYTES-4)
+            .ok_or_else(||error("source map size limit exceeded"))?;
+        let next=offset.checked_add(other.next).filter(|n|n-1<=u32::MAX as usize)
+            .ok_or_else(||error("source map offset limit exceeded"))?;
+        let files=Arc::make_mut(&mut self.files);
+        files.reserve(count-files.len());
+        files.extend(other.files.iter().map(|f|File{name:f.name.clone(),start:f.start+offset,end:f.end+offset,lines:f.lines.clone()}));
+        self.next=next;self.bytes=bytes;Ok(offset)
+    }
     /// EOF belongs to its own file. Cross-file spans are invalid.
     pub fn locate(&self,span:Span)->Option<Location<'_>>{
         if span.start>span.end{return None;}
@@ -121,6 +138,20 @@ mod tests{
         assert_eq!(decoded.encode().unwrap(),bytes);
         for n in 0..bytes.len(){assert!(SourceMap::decode(&bytes[..n]).is_err());}
         let mut extra=bytes.clone();extra.push(0);assert!(SourceMap::decode(&extra).is_err());
+    }
+    #[test]fn append_relocates_and_preserves_original_maps(){
+        let mut a=SourceMap::default();a.add("a","x\n").unwrap();
+        let mut b=SourceMap::default();b.add("b","é\n").unwrap();b.add("empty","").unwrap();
+        let old=a.clone();let offset=a.append_map(&b).unwrap();
+        assert_eq!(offset,3);
+        assert_eq!(a.locate(Span{start:offset+3,end:offset+3}).unwrap().line,2);
+        assert_eq!(a.locate(Span{start:offset+4,end:offset+4}).unwrap().source,"empty");
+        assert!(old.locate(Span{start:offset,end:offset}).is_none());
+        assert_eq!(b.locate(Span{start:0,end:2}).unwrap().source,"b");
+        assert_eq!(SourceMap::decode(&a.encode().unwrap()).unwrap().encode().unwrap(),a.encode().unwrap());
+        // Construct a huge virtual span without allocating its source bytes.
+        let mut huge=SourceMap::default();huge.append("huge",u32::MAX as usize-1,vec![0]).unwrap();
+        let before=huge.encode().unwrap();assert!(huge.append_map(&b).is_err());assert_eq!(huge.encode().unwrap(),before);
     }
     #[test]fn invalid_line_tables_are_rejected(){
         let mut m=SourceMap::default();m.add("a","x\ny").unwrap();
