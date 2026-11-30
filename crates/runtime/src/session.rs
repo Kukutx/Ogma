@@ -235,6 +235,11 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
             Return=>{
                 let value=self.stack.pop().ok_or_else(||err("missing return value"))?;
                 if self.stack.len()!=self.stack_base||Some(value.ty())!=self.program.bodies()[self.body].result{return Err(err("invalid return value"));}
+                // Retiring a frame visits its local slots, just as a tail
+                // call does. Charge that normal-path work before restoring
+                // the caller or publishing a directly invoked result.
+                let cleared=self.slots.len()-self.slot_base;
+                self.metrics.work=charge(self.metrics.work,cleared,self.limits.work).ok_or_else(||err("work budget exhausted"))?;
                 if self.frames.is_empty()&&self.direct{
                     // The return crosses the same resource boundary as Print.
                     // Do not publish it to the sink or retain it on failure.
@@ -253,7 +258,10 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
                 self.stack.push(value);
             }
             Trap=>return Err(err("missing return")),
-            Halt=>return Ok(true),
+            Halt=>{
+                self.metrics.work=charge(self.metrics.work,self.slots.len(),self.limits.work).ok_or_else(||err("work budget exhausted"))?;
+                return Ok(true);
+            },
         }
         if self.stack.len()>self.limits.stack{return Err(err("operand stack limit exceeded"));}
         self.metrics.peak_stack=self.metrics.peak_stack.max(self.stack.len());
@@ -261,3 +269,60 @@ impl<'p,'h,S:OutputSink+?Sized,H:host::Host+?Sized> Session<'p,'h,S,H>{
     }
 }
 fn charge(used:usize,additional:usize,limit:usize)->Option<usize>{used.checked_add(additional).filter(|n|*n<=limit)}
+
+#[cfg(test)]
+mod frame_work_tests{
+    use super::*;
+    use ogma_bytecode::{Body,Located,Type,VerifyLimits};
+    fn code(ops:Vec<Instruction>)->Vec<Located>{
+        ops.into_iter().map(|instruction|Located{instruction,span:Span{start:0,end:0}}).collect()
+    }
+    fn program()->Program{
+        use Instruction::*;
+        Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:0,code:code(vec![Call(1),Print,Halt])},
+            Body{name:"f".into(),params:vec![],result:Some(Type::Int),slots:100,code:code(vec![Push(Value::Int(7)),Return])},
+        ],VerifyLimits::default()).unwrap()
+    }
+    #[test]fn ordinary_return_charges_frame_retirement_before_caller_effects(){
+        let p=program();let mut out=Vec::new();let mut host=host::Deny;
+        {
+            let mut s=Session::new(&p,Limits{work:103,..Limits::default()},&mut out,&mut host).unwrap();
+            assert_eq!(s.run_slice(2),Ok(Progress::Paused));
+            assert_eq!(s.metrics().work,102);
+            let e=s.run_slice(1).unwrap_err();
+            assert!(e.message.contains("work budget"));
+            assert_eq!(s.metrics().work,103);
+            assert_eq!(s.run_slice(10).unwrap_err(),e);
+            assert!(s.slots.is_empty()&&s.frames.is_empty());
+        }
+        assert!(out.is_empty());
+        {
+            let mut s=Session::new(&p,Limits{work:205,..Limits::default()},&mut out,&mut host).unwrap();
+            assert_eq!(s.run_slice(100),Ok(Progress::Halted));
+            assert_eq!(s.metrics().work,205);
+        }
+        assert_eq!(out,vec![Value::Int(7)]);
+    }
+    #[test]fn direct_return_and_entry_halt_charge_slot_retirement(){
+        let p=program();let mut out=Vec::new();let mut host=host::Deny;
+        for work in [201,202]{
+            let mut s=Session::invoke(&p,1,&[],Limits{work,..Limits::default()},&mut out,&mut host).unwrap();
+            if work==201{
+                assert!(s.run_slice(100).unwrap_err().message.contains("work budget"));
+                assert_eq!(s.result(),None);
+            }else{
+                assert_eq!(s.run_slice(100),Ok(Progress::Halted));
+                assert_eq!(s.result(),Some(&Value::Int(7)));
+                assert_eq!(s.metrics().work,202);
+            }
+        }
+        assert!(out.is_empty());
+        let p=Program::new(code(vec![Instruction::Halt]),100,VerifyLimits::default()).unwrap();
+        for work in [200,201]{
+            let mut s=Session::new(&p,Limits{work,..Limits::default()},&mut out,&mut host).unwrap();
+            if work==200{assert!(s.run_slice(1).unwrap_err().message.contains("work budget"));}
+            else{assert_eq!(s.run_slice(1),Ok(Progress::Halted));assert_eq!(s.metrics().work,201);}
+        }
+    }
+}
