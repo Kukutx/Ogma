@@ -6,7 +6,8 @@ pub fn promote(v:Value)->Result<Value,&'static str>{
 pub fn unary(op:Op,v:Value)->Result<Value,&'static str>{
     Ok(match (op,v){
         (Op::Neg,Value::Int(n))=>Value::Int(n.checked_neg().ok_or("integer overflow")?),
-        (Op::Neg,Value::Float(n))=>Value::Float(-n),
+        (Op::Neg,Value::Float(n)) if n.is_finite()=>Value::Float(-n),
+        (Op::Neg,Value::Float(_))=>return Err("non-finite operand"),
         (Op::Not,Value::Bool(b))=>Value::Bool(!b),
         _=>return Err("invalid unary operand"),
     })
@@ -28,6 +29,14 @@ fn compare_int_float(integer:i64,float:f64)->Result<core::cmp::Ordering,&'static
 pub fn binary(op: Op, a: Value, b: Value) -> Result<Value, &'static str> {
     use Value::*;
     use Op::*;
+    // The evaluator is public: callers are not necessarily executing a
+    // verified Program. Enforce the scalar value invariants here as well.
+    if matches!(&a,Float(n) if !n.is_finite())||matches!(&b,Float(n) if !n.is_finite()){
+        return Err("non-finite operand");
+    }
+    if matches!(&a,String(s) if s.len()>crate::MAX_STRING_BYTES)||matches!(&b,String(s) if s.len()>crate::MAX_STRING_BYTES){
+        return Err("string size limit exceeded");
+    }
     if let (Int(x), Int(y)) = (&a, &b) {
         let (x,y)=(*x,*y);
         return Ok(match op {
@@ -71,8 +80,52 @@ pub fn binary(op: Op, a: Value, b: Value) -> Result<Value, &'static str> {
             let mut s=std::string::String::with_capacity(len);s.push_str(x);s.push_str(y);return Ok(String(s.into()));
         }
     }
-    match op {
-        Eq if a.ty() == b.ty() => Ok(Bool(a == b)), Ne if a.ty() == b.ty() => Ok(Bool(a != b)),
-        _ => Err("invalid binary operands"),
+    // Do not fall back to Value::PartialEq: it includes recursive arrays,
+    // which the language's operator signatures explicitly reject.
+    match (op,a,b) {
+        (Eq,Bool(x),Bool(y))=>Ok(Bool(x==y)),
+        (Ne,Bool(x),Bool(y))=>Ok(Bool(x!=y)),
+        (And,Bool(x),Bool(y))=>Ok(Bool(x&&y)),
+        (Or,Bool(x),Bool(y))=>Ok(Bool(x||y)),
+        (Eq,Char(x),Char(y))=>Ok(Bool(x==y)),
+        (Ne,Char(x),Char(y))=>Ok(Bool(x!=y)),
+        (Eq,String(x),String(y))=>Ok(Bool(x==y)),
+        (Ne,String(x),String(y))=>Ok(Bool(x!=y)),
+        _=>Err("invalid binary operands"),
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{types,Scalar};
+    #[test]fn evaluator_agrees_with_operator_signatures(){
+        use Value::*;use Op::*;
+        let values=[Int(2),Float(2.5),Bool(true),Char('x'),String("x".into()),
+            Array(crate::Array::new(Scalar::Int,vec![Int(2)]).unwrap())];
+        for a in &values{
+            for b in &values{
+                for op in [Add,Sub,Mul,Div,Rem,Eq,Ne,Lt,Le,Gt,Ge,And,Or,Neg,Not]{
+                    assert_eq!(binary(op,a.clone(),b.clone()).ok().map(|v|v.ty()),types::binary(op,a.ty(),b.ty()),"{op:?} {a:?} {b:?}");
+                }
+            }
+            for op in [Neg,Not,Add]{
+                assert_eq!(unary(op,a.clone()).ok().map(|v|v.ty()),types::unary(op,a.ty()));
+            }
+        }
+    }
+    #[test]fn direct_calls_reject_invalid_values_without_recursive_comparison(){
+        use Value::*;use Op::*;
+        for n in [f64::NAN,f64::INFINITY,f64::NEG_INFINITY]{
+            assert!(unary(Neg,Float(n)).is_err());
+            for op in [Eq,Ne,Lt,Le,Gt,Ge,Add,Sub,Mul,Div,Rem]{
+                assert!(binary(op,Float(n),Float(1.0)).is_err());
+                assert!(binary(op,Int(1),Float(n)).is_err());
+            }
+        }
+        let huge=String("x".repeat(crate::MAX_STRING_BYTES+1).into());
+        assert!(binary(Eq,huge.clone(),huge).is_err());
+        let array=Array(crate::Array::new(Scalar::Int,vec![Int(1)]).unwrap());
+        assert!(binary(Eq,array.clone(),array).is_err());
     }
 }
