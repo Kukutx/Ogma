@@ -49,6 +49,20 @@ impl Program {
         Self::module(vec![Body { name: "<entry>".into(), params: vec![], result: None, code, slots }], limits)
     }
     pub fn module(bodies: Vec<Body>, limits: VerifyLimits) -> Result<Self, Diagnostic> {
+        let mut work=verify::MAX_WORK;
+        Self::module_with_remaining(bodies,limits,&mut work)
+    }
+    /// Validate a complete module using a caller-owned allowance. Metadata,
+    /// structural scans and dataflow all consume the same bounded budget.
+    /// No Program is returned on failure; admitted work is not refunded.
+    pub fn module_with_remaining(bodies:Vec<Body>,limits:VerifyLimits,remaining:&mut usize)->Result<Self,Diagnostic>{
+        let allowance=(*remaining).min(verify::MAX_WORK);
+        let mut work=allowance;
+        let result=Self::module_impl(bodies,limits,&mut work);
+        *remaining-=allowance-work;
+        result
+    }
+    fn module_impl(bodies:Vec<Body>,limits:VerifyLimits,work:&mut usize)->Result<Self,Diagnostic>{
         let span = Span { start: 0, end: 0 };
         if bodies.is_empty() || bodies.len() > 4096 || bodies[0].result.is_some() || !bodies[0].params.is_empty() {
             return Err(Diagnostic::new(span, "invalid module entry"));
@@ -59,17 +73,25 @@ impl Program {
         let mut host_names=std::collections::BTreeMap::new();
         let mut max_stack = 0;
         let mut max_slots = 0;
-        let mut work=verify::MAX_WORK;
+        let exhausted=||Diagnostic::new(span,"verification work limit exceeded");
+        *work=work.checked_sub(bodies.len()).ok_or_else(exhausted)?;
+        // Preflight the aggregate body metadata before any instruction scan.
         for (index, body) in bodies.iter().enumerate() {
             total = total.checked_add(body.code.len()).ok_or_else(|| Diagnostic::new(span, "instruction count overflow"))?;
             if total > limits.instructions || body.slots > limits.slots || body.params.len() > 128 || body.name.len()>4096 || body.name.is_empty() || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
                 return Err(Diagnostic::new(span, "invalid body or bytecode size limit"));
             }
             max_slots=max_slots.max(body.slots);
+        }
+        // Both metadata and structural scans are unavoidable for every
+        // instruction, including unreachable code. Admit them together.
+        *work=work.checked_sub(total.checked_mul(2).ok_or_else(exhausted)?).ok_or_else(exhausted)?;
+        for body in &bodies{
             for loc in &body.code {
                 if loc.span.start>loc.span.end || loc.span.end>u32::MAX as usize{return Err(Diagnostic::new(loc.span,"invalid source span"));}
                 if let Instruction::HostCall(sig)=&loc.instruction{
                     if !sig.valid(){return Err(Diagnostic::new(loc.span,"invalid host signature"));}
+                    *work=work.checked_sub(sig.name.len()+sig.params.len()+1).ok_or_else(exhausted)?;
                     host_bytes=host_bytes.checked_add(sig.name.len()+sig.params.len()+1).filter(|n|*n<=MAX_MODULE_HOST_BYTES).ok_or_else(||Diagnostic::new(loc.span,"host signature budget exceeded"))?;
                     if let Some(old)=host_names.insert(sig.name.as_str(),sig.as_ref()){
                         if old!=sig.as_ref(){return Err(Diagnostic::new(loc.span,"conflicting host signatures"));}
@@ -83,7 +105,7 @@ impl Program {
         }
         // Check metadata for every callee before running any dataflow analysis.
         for body in &bodies{
-            max_stack=max_stack.max(Self::verify_body(body,&bodies,limits,&mut work)?);
+            max_stack=max_stack.max(Self::verify_body(body,&bodies,limits,work)?);
         }
         Ok(Self { bodies:bodies.into(),max_stack,max_slots,instructions:total,source_map:None,dependencies:Arc::new(OnceLock::new()) })
     }
@@ -270,6 +292,29 @@ mod typed_tests{
 #[cfg(test)]
 mod local_type_budget_tests{
     use super::*;
+    #[test]fn full_verification_shares_metadata_structural_and_dataflow_budget(){
+        use Instruction::*;
+        let span=Span{start:0,end:0};
+        let body=Body{name:"entry".into(),params:vec![],result:None,slots:0,code:
+            vec![Halt,Push(Value::Int(7)),Pop,Halt].into_iter().map(|instruction|Located{instruction,span}).collect()};
+        let limits=VerifyLimits::default();
+        let mut remaining=1000;
+        let p=Program::module_with_remaining(vec![body.clone()],limits,&mut remaining).unwrap();
+        let cost=1000-remaining;assert!(cost>9);
+        let mut exact=cost*2;
+        for _ in 0..2{
+            assert_eq!(Program::module_with_remaining(vec![body.clone()],limits,&mut exact).unwrap().instruction_count(),p.instruction_count());
+        }
+        assert_eq!(exact,0);
+        let mut short=cost-1;
+        assert!(Program::module_with_remaining(vec![body.clone()],limits,&mut short).is_err());
+        let mut below_scan=8;
+        let mut invalid=body;
+        invalid.code[1].instruction=Jump(999);
+        assert!(Program::module_with_remaining(vec![invalid.clone()],limits,&mut below_scan).unwrap_err().message.contains("verification work"));
+        let mut enough=1000;
+        assert!(Program::module_with_remaining(vec![invalid],limits,&mut enough).unwrap_err().message.contains("invalid jump"));
+    }
     #[test]fn type_queries_charge_the_callers_shared_budget(){
         use Instruction::*;
         let span=Span{start:0,end:0};
