@@ -4,33 +4,66 @@ use crate::{Instruction,Located,Diagnostic,Span};
 pub struct Block{pub start:usize,pub end:usize,pub successors:[Option<usize>;2]}
 #[derive(Debug,Clone)]
 pub struct Graph{blocks:Vec<Block>,block_at:Vec<usize>}
+const MAX_GRAPH_WORK:usize=16*1024*1024;
+const MAX_GRAPH_BLOCKS:usize=1_000_000;
 impl Graph{
     pub fn build(code:&[Located])->Result<Self,Diagnostic>{
+        let mut work=MAX_GRAPH_WORK;
+        Self::build_with_remaining(code,&mut work)
+    }
+    /// Admit the instruction index and exact block count before allocating
+    /// either table. Charge a caller-owned allowance, capped per graph.
+    pub fn build_with_remaining(code:&[Located],remaining:&mut usize)->Result<Self,Diagnostic>{
+        let allowance=(*remaining).min(MAX_GRAPH_WORK);
+        let mut work=allowance;
+        let result=Self::build_impl(code,&mut work);
+        *remaining-=allowance-work;
+        result
+    }
+    fn build_impl(code:&[Located],work:&mut usize)->Result<Self,Diagnostic>{
         use Instruction::*;
-        if code.is_empty(){return Err(Diagnostic::new(Span{start:0,end:0},"empty control flow"));}
-        let mut leaders=vec![false;code.len()];leaders[0]=true;
+        let error=|s:&str|Diagnostic::new(Span{start:0,end:0},s);
+        if code.is_empty(){return Err(error("empty control flow"));}
+        *work=work.checked_sub(code.len()).ok_or_else(||error("control flow work limit exceeded"))?;
+        // Reuse the final PC index as a temporary leader map. A zero
+        // marks a leader, MAX an unmarked PC, until blocks are emitted.
+        let mut block_at=Vec::new();
+        block_at.try_reserve_exact(code.len()).map_err(|_|error("control flow index capacity exceeded"))?;
+        block_at.resize(code.len(),usize::MAX);
+        block_at[0]=0;
+        let mut count=1usize;
+        let mut mark=|pc:usize,loc:&Located|->Result<(),Diagnostic>{
+            let value=block_at.get_mut(pc).ok_or_else(||Diagnostic::new(loc.span,"invalid jump target"))?;
+            if *value==usize::MAX{
+                if count==MAX_GRAPH_BLOCKS{return Err(error("control flow block limit exceeded"));}
+                *value=0;count+=1;
+            }
+            Ok(())
+        };
         for (i,loc) in code.iter().enumerate(){
             match &loc.instruction{
                 Jump(t)|JumpFalse(t)=>{
-                    *leaders.get_mut(*t).ok_or_else(||Diagnostic::new(loc.span,"invalid jump target"))?=true;
-                    if i+1<code.len(){leaders[i+1]=true;}
+                    mark(*t,loc)?;
+                    if i+1<code.len(){mark(i+1,loc)?;}
                 }
-                Halt|Return|Trap=>{if i+1<code.len(){leaders[i+1]=true;}}
+                Halt|Return|Trap=>{if i+1<code.len(){mark(i+1,loc)?;}}
                 _=>{}
             }
         }
-        let starts:Vec<_>=leaders.iter().enumerate().filter_map(|(i,b)|b.then_some(i)).collect();
-        let mut blocks=Vec::with_capacity(starts.len());let mut block_at=vec![0;code.len()];
-        for (id,&start) in starts.iter().enumerate(){
-            let end=starts.get(id+1).copied().unwrap_or(code.len());
-            block_at[start..end].fill(id);
+        *work=work.checked_sub(count).ok_or_else(||error("control flow work limit exceeded"))?;
+        let mut blocks=Vec::new();
+        blocks.try_reserve_exact(count).map_err(|_|error("control flow block capacity exceeded"))?;
+        let mut start=0;
+        for end in 1..=code.len(){
+            if end<code.len()&&block_at[end]!=0{continue;}
+            block_at[start..end].fill(blocks.len());
             let successors=match &code[end-1].instruction{
                 Jump(t)=>[Some(*t),None],
                 JumpFalse(t)=>[Some(*t),Some(end)],
                 Halt|Return|Trap=>[None,None],
                 _=>[Some(end),None],
             };
-            blocks.push(Block{start,end,successors});
+            blocks.push(Block{start,end,successors});start=end;
         }
         Ok(Self{blocks,block_at})
     }
@@ -69,7 +102,7 @@ impl Dominance{
         }
     }
 }
-const MAX_DOMINANCE_BLOCKS:usize=1_000_000;
+const MAX_DOMINANCE_BLOCKS:usize=MAX_GRAPH_BLOCKS;
 const MAX_DOMINANCE_WORK:usize=16*1024*1024;
 fn dominance_error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
 fn charge(work:&mut usize)->Result<(),Diagnostic>{
@@ -390,6 +423,27 @@ mod dominance_tests{
 #[cfg(test)]
 mod shared_budget_tests{
     use super::*;
+    #[test]fn graph_construction_admits_index_and_exact_block_count(){
+        let span=Span{start:0,end:0};
+        let code=[Instruction::Push(crate::Value::Bool(true)),Instruction::JumpFalse(3),
+            Instruction::Jump(3),Instruction::Halt].map(|instruction|Located{instruction,span});
+        let mut short=3;
+        assert!(Graph::build_with_remaining(&code,&mut short).is_err());assert_eq!(short,3);
+        let mut short=6;
+        assert!(Graph::build_with_remaining(&code,&mut short).is_err());assert_eq!(short,2);
+        let mut exact=14;
+        for _ in 0..2{
+            let g=Graph::build_with_remaining(&code,&mut exact).unwrap();
+            assert_eq!(g.blocks().len(),3);
+            assert_eq!((0..4).map(|pc|g.block_at(pc).unwrap()).collect::<Vec<_>>(),vec![0,0,1,2]);
+            assert_eq!(g.blocks()[0].successors,[Some(3),Some(2)]);
+        }
+        assert_eq!(exact,0);
+        let invalid=[Located{instruction:Instruction::Jump(1),span}];
+        let mut work=2;
+        assert!(Graph::build_with_remaining(&invalid,&mut work).unwrap_err().message.contains("invalid jump"));
+        assert_eq!(work,1);
+    }
     #[test]fn iterated_frontier_charges_dense_state_and_consumes_shared_work(){
         let span=Span{start:0,end:0};
         let code:Vec<_>=(1..4096).map(Instruction::Jump).chain(core::iter::once(Instruction::Halt))

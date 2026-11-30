@@ -29,11 +29,9 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
     // Account for structural graph construction even for mostly dead code,
     // before allocating its PC/block indices. State payloads are charged
     // separately below, including zero-slot and zero-stack bodies.
-    charge(work,code.len(),&code[0])?;
     charge(work,retained,&code[0])?;
-    let graph=crate::cfg::Graph::build(code)?;
+    let graph=crate::cfg::Graph::build_with_remaining(code,work)?;
     let blocks=graph.blocks();
-    charge(work,blocks.len(),&code[0])?;
     let mut states:Vec<Option<State>>=vec![None;blocks.len()];
     let mut queued=vec![false;blocks.len()];
     let mut initial=State{initialized:vec![0;words],stack:Vec::new()};
