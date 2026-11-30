@@ -39,19 +39,28 @@ impl Pass for ConstantFold{
     fn name(&self)->&str{"constant-fold"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
         let mut work=propagation::MAX_WORK;
-        let bodies=program.bodies().iter().map(|body|{
-            let changes=propagation::replacements(body,program.bodies(),&mut work).unwrap_or_default();
-            if changes.is_empty(){return fold_body(body);}
-            let mut body=body.clone();
-            for (pc,value) in changes{body.code[pc].instruction=Instruction::Push(value.value());}
-            fold_body(&body)
-        }).collect::<Result<Vec<_>,_>>()?;
+        let changes=program.bodies().iter().map(|body|{
+            let replacements=propagation::replacements(body,program.bodies(),&mut work).unwrap_or_default();
+            if replacements.is_empty(){return fold_body(body);}
+            let mut changed=body.clone();
+            for (pc,value) in replacements{changed.code[pc].instruction=Instruction::Push(value.value());}
+            Ok(Some(fold_body(&changed)?.unwrap_or(changed)))
+        }).collect::<Result<Vec<_>,Diagnostic>>()?;
+        if changes.iter().all(Option::is_none){program.check_limits(limits)?;return Ok(program.clone());}
+        let bodies=changes.into_iter().zip(program.bodies()).map(|(new,old)|new.unwrap_or_else(||old.clone())).collect();
         verify_like(bodies,limits,program)
     }
 }
-fn fold_body(body:&Body)->Result<Body,Diagnostic>{
+fn fold_body(body:&Body)->Result<Option<Body>,Diagnostic>{
     use Instruction::*;
     let code=&body.code;
+    // Without a first adjacent literal candidate, no cascade can begin.
+    // Avoid allocating graph, remap or output buffers for straight-line
+    // loads, calls, prints and other nonfoldable instruction sequences.
+    let unary=code.windows(2).any(|p|matches!((&p[0].instruction,&p[1].instruction),(Push(_),Unary(_)|Promote)));
+    let binary=code.windows(3).any(|p|matches!((&p[0].instruction,&p[1].instruction,&p[2].instruction),(Push(a),Push(b),Binary(_))
+        if !matches!((a,b),(ogma_bytecode::Value::String(_),_)|(_,ogma_bytecode::Value::String(_)))));
+    if !unary&&!binary{return Ok(None);}
     let graph=ogma_bytecode::cfg::Graph::build(code)?;
     let mut leaders=vec![false;code.len()];
     for block in graph.blocks(){leaders[block.start]=true;}
@@ -76,10 +85,11 @@ fn fold_body(body:&Body)->Result<Body,Diagnostic>{
             output.push(Located{instruction:Push(value),span:loc.span});
         }else{output.push(loc.clone());}
     }
+    if output.len()==code.len(){return Ok(None);}
     for loc in &mut output{
         if let Jump(t)|JumpFalse(t)=&mut loc.instruction{*t=remap[*t];}
     }
-    Ok(Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output})
+    Ok(Some(Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output}))
 }
 
 #[derive(Default)]
@@ -87,14 +97,16 @@ pub struct ControlFlowSimplify;
 impl Pass for ControlFlowSimplify{
     fn name(&self)->&str{"control-flow-simplify"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
-        let bodies=program.bodies().iter().map(simplify).collect::<Result<Vec<_>,_>>()?;
+        let changes=program.bodies().iter().map(simplify).collect::<Result<Vec<_>,_>>()?;
+        if changes.iter().all(Option::is_none){program.check_limits(limits)?;return Ok(program.clone());}
+        let bodies=changes.into_iter().zip(program.bodies()).map(|(new,old)|new.unwrap_or_else(||old.clone())).collect();
         verify_like(bodies,limits,program)
     }
 }
 /// Resolve acyclic chains of unconditional jumps in linear time. Cycles
 /// and paths into cycles deliberately keep their original targets, so
 /// nonterminating control flow is not turned into fallthrough or a return.
-fn thread_jumps(code:&mut [Located]){
+fn thread_jumps(code:&mut [Located])->bool{
     use Instruction::*;
     #[derive(Clone,Copy)]
     enum Target{Unknown,Visiting,Resolved(usize),Cyclic}
@@ -116,28 +128,43 @@ fn thread_jumps(code:&mut [Located]){
         };
         for pc in path.drain(..){targets[pc]=result;}
     }
+    let mut changed=false;
     for loc in code{
         if let Jump(t)|JumpFalse(t)=&mut loc.instruction{
-            if let Target::Resolved(target)=targets[*t]{*t=target;}
+            if let Target::Resolved(target)=targets[*t]{
+                changed|=*t!=target;
+                *t=target;
+            }
         }
     }
+    changed
 }
-fn simplify(body:&Body)->Result<Body,Diagnostic>{
+fn simplify(body:&Body)->Result<Option<Body>,Diagnostic>{
     use Instruction::*;
     use ogma_bytecode::{cfg::Graph,Value};
-    let mut code=body.code.clone();
+    // Verified straight-line bodies have a single terminal instruction.
+    // A prior terminator can leave dead code, so it must still be analyzed.
+    let code=&body.code;
+    if !code.iter().enumerate().any(|(i,loc)|match loc.instruction{
+        Jump(_)|JumpFalse(_)=>true,
+        Halt|Return|Trap=>i+1<code.len(),
+        _=>false,
+    }){return Ok(None);}
+    let mut code=code.clone();
+    let mut changed=false;
     let graph=Graph::build(&code)?;
     for block in graph.blocks(){
         if block.end-block.start<2{continue;}
         let i=block.end-2;
         if let (Push(Value::Bool(value)),JumpFalse(target))=(&code[i].instruction,&code[i+1].instruction){
             let next=if *value{block.end}else{*target};
-            if next<code.len(){code[i].instruction=Jump(next);}
+            if next<code.len(){code[i].instruction=Jump(next);changed=true;}
         }
     }
-    thread_jumps(&mut code);
+    changed|=thread_jumps(&mut code);
     let graph=Graph::build(&code)?;
     let reachable=graph.reachable()?;
+    if !changed&&reachable.iter().all(|r|*r){return Ok(None);}
     let mut output=Vec::new();let mut remap=vec![usize::MAX;code.len()];
     for (id,block) in graph.blocks().iter().enumerate(){
         if !reachable[id]{continue;}
@@ -151,7 +178,7 @@ fn simplify(body:&Body)->Result<Body,Diagnostic>{
             _=>{}
         }
     }
-    Ok(Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output})
+    Ok(Some(Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output}))
 }
 /// Opt-in compact pipeline. Unlike the default pipeline this also changes
 /// physical local-slot requirements and removes discarded pure operations.
@@ -209,6 +236,30 @@ mod tests{
         let original=program(1);
         let verified=optimize(&original,&[],limits).unwrap();
         assert!(std::ptr::eq(original.bodies(),verified.bodies()));
+    }
+    #[test]fn unchanged_default_passes_share_the_verified_program(){
+        use Instruction::*;
+        use ogma_bytecode::Op;
+        let span=Span{start:0,end:0};
+        let limits=VerifyLimits::default();
+        for code in [
+            vec![Push(Value::Int(1)),Print,Halt],
+            vec![Push(Value::Int(1)),Push(Value::Int(0)),Binary(Op::Div),Print,Halt],
+            vec![Jump(0)],
+        ]{
+            let original=Program::new(code.into_iter().map(|instruction|Located{instruction,span}).collect(),0,limits).unwrap();
+            let folded=optimize(&original,&[&ConstantFold],limits).unwrap();
+            let simplified=optimize_default(&original,limits).unwrap();
+            assert!(std::ptr::eq(original.bodies(),folded.bodies()));
+            assert!(std::ptr::eq(original.bodies(),simplified.bodies()));
+            assert_eq!(ogma_bytecode::codec::encode(&original).unwrap(),ogma_bytecode::codec::encode(&simplified).unwrap());
+        }
+        let original=Program::new(vec![Push(Value::Int(1)),Push(Value::Int(2)),Binary(Op::Add),Print,Halt]
+            .into_iter().map(|instruction|Located{instruction,span}).collect(),0,limits).unwrap();
+        let folded=optimize_default(&original,limits).unwrap();
+        assert!(!std::ptr::eq(original.bodies(),folded.bodies()));
+        assert_eq!(folded.instruction_count(),3);
+        assert!(optimize_default(&folded,VerifyLimits{instructions:2,..limits}).is_err());
     }
     #[test]fn jump_threading_handles_long_chains_and_cycles_without_recursion(){
         use Instruction::*;
