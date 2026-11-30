@@ -5,6 +5,8 @@ pub mod cfg;
 pub mod link;
 mod verify;
 use ogma_diagnostics::{Diagnostic, Span, source_map::SourceMap};
+use std::sync::{Arc,OnceLock};
+type DependencyCache=Arc<OnceLock<Box<[OnceLock<link::BodyDependencies>]>>>;
 pub use ogma_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, MAX_ARRAY_ELEMENTS, MAX_ARRAY_RANK, MAX_LOGICAL_ARRAY_ELEMENTS};
 #[derive(Debug, Clone)]
 pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), MakeNestedArray(Type,usize), Index, Length, HostCall(std::sync::Arc<HostSignature>) }
@@ -28,6 +30,7 @@ pub struct Program {
     max_slots:usize,
     instructions:usize,
     source_map:Option<SourceMap>,
+    dependencies:DependencyCache,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct VerifyLimits { pub instructions: usize, pub slots: usize, pub stack: usize }
@@ -75,7 +78,7 @@ impl Program {
         for body in &bodies{
             max_stack=max_stack.max(Self::verify_body(body,&bodies,limits,&mut work)?);
         }
-        Ok(Self { bodies:bodies.into(),max_stack,max_slots,instructions:total,source_map:None })
+        Ok(Self { bodies:bodies.into(),max_stack,max_slots,instructions:total,source_map:None,dependencies:Arc::new(OnceLock::new()) })
     }
     fn verify_body(body: &Body, bodies: &[Body], limits: VerifyLimits, work:&mut usize) -> Result<usize, Diagnostic> {
         let code = &body.code;
@@ -134,6 +137,13 @@ impl Program {
     pub fn instructions(&self) -> &[Located] { &self.bodies[0].code }
     pub fn slot_count(&self) -> usize { self.bodies[0].slots }
     pub fn bodies(&self) -> &[Body] { &self.bodies }
+    // Cache only bodies reached by dependency analysis. Immutable Program
+    // clones share this index; transformed programs receive a fresh index.
+    pub(crate) fn body_dependencies(&self,id:usize)->&link::BodyDependencies{
+        let entries=self.dependencies.get_or_init(||(0..self.bodies.len())
+            .map(|_|OnceLock::new()).collect::<Vec<_>>().into_boxed_slice());
+        entries[id].get_or_init(||link::BodyDependencies::build(&self.bodies[id]))
+    }
     pub fn max_stack(&self) -> usize { self.max_stack }
 }
 

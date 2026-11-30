@@ -108,6 +108,27 @@ pub struct Reachability{
     pub bodies:Vec<usize>,
     pub hosts:Vec<std::sync::Arc<crate::HostSignature>>,
 }
+/// Unique structural edges in one verified body, built lazily and shared
+/// with immutable clones of its owning Program. Dead blocks are included.
+#[derive(Debug)]
+pub(crate) struct BodyDependencies{
+    calls:Box<[usize]>,
+    hosts:Box<[std::sync::Arc<crate::HostSignature>]>,
+}
+impl BodyDependencies{
+    pub(crate) fn build(body:&Body)->Self{
+        let mut calls=BTreeSet::new();
+        let mut hosts=BTreeMap::new();
+        for loc in &body.code{
+            match &loc.instruction{
+                Instruction::Call(id)=>{calls.insert(*id);}
+                Instruction::HostCall(sig)=>{hosts.entry(sig.name.as_str()).or_insert_with(||sig.clone());}
+                _=>{}
+            }
+        }
+        Self{calls:calls.into_iter().collect(),hosts:hosts.into_values().collect()}
+    }
+}
 /// Body zero is always retained; additional roots preserve independently
 /// callable functions. No call graph recursion on the host stack.
 pub fn reachability(program:&Program,roots:&[usize])->Result<Reachability,Diagnostic>{
@@ -131,15 +152,11 @@ fn closure(program:&Program,roots:&[usize],entry:bool)->Result<Reachability,Diag
     }
     let mut hosts=BTreeMap::new();
     while let Some(id)=pending.pop(){
-        for loc in &program.bodies()[id].code{
-            match &loc.instruction{
-                Instruction::Call(target)=>{
-                    if !seen[*target]{seen[*target]=true;pending.push(*target);}
-                }
-                Instruction::HostCall(sig)=>{hosts.entry(sig.name.as_str()).or_insert_with(||sig.clone());}
-                _=>{}
-            }
+        let dependencies=program.body_dependencies(id);
+        for &target in &dependencies.calls{
+            if !seen[target]{seen[target]=true;pending.push(target);}
         }
+        for sig in &dependencies.hosts{hosts.entry(sig.name.as_str()).or_insert_with(||sig.clone());}
     }
     Ok(Reachability{bodies:seen.iter().enumerate().filter_map(|(i,b)|b.then_some(i)).collect(),
         hosts:hosts.into_values().collect()})
@@ -175,4 +192,45 @@ pub fn retain(program:&Program,roots:&[usize],limits:VerifyLimits)->Result<(Prog
     let result=Program::module(bodies,limits)?;
     let result=match program.source_map(){Some(map)=>result.with_source_map(map.clone())?,None=>result};
     Ok((result,remap))
+}
+
+
+#[cfg(test)]
+mod dependency_cache_tests{
+    use super::*;
+    use crate::{Located,Type,Value,HostSignature};
+    use std::sync::Arc;
+    #[test]fn dependency_cache_is_lazy_shared_and_uses_unique_structural_edges(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let sig=Arc::new(HostSignature{name:"external".into(),params:vec![],result:Type::Int});
+        let p=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:0,code:vec![loc(Instruction::Halt)]},
+            Body{name:"a".into(),params:vec![],result:Some(Type::Int),slots:0,code:vec![
+                loc(Instruction::Call(2)),loc(Instruction::Pop),loc(Instruction::Call(2)),loc(Instruction::Return)]},
+            Body{name:"b".into(),params:vec![],result:Some(Type::Int),slots:0,code:vec![
+                loc(Instruction::HostCall(sig.clone())),loc(Instruction::Return),
+                loc(Instruction::HostCall(sig.clone())),loc(Instruction::Return)]},
+            Body{name:"unused".into(),params:vec![],result:Some(Type::Int),slots:0,code:vec![
+                loc(Instruction::Push(Value::Int(7))),loc(Instruction::Return)]},
+        ],VerifyLimits::default()).unwrap();
+        assert!(p.dependencies.get().is_none());
+        let cloned=p.clone();
+        let result=dependencies(&p,&[1]).unwrap();
+        assert_eq!(result.bodies,[1,2]);assert_eq!(result.hosts.len(),1);
+        assert!(Arc::ptr_eq(&result.hosts[0],&sig));
+        let cache=p.dependencies.get().unwrap();
+        assert!(cache[0].get().is_none());assert!(cache[3].get().is_none());
+        assert_eq!(cache[1].get().unwrap().calls.as_ref(),&[2]);
+        assert_eq!(cache[2].get().unwrap().hosts.len(),1);
+        assert!(std::ptr::eq(p.body_dependencies(1),cloned.body_dependencies(1)));
+        std::thread::scope(|s|{
+            let a=s.spawn(||dependencies(&p,&[1]).unwrap());
+            let b=s.spawn(||reachability(&cloned,&[1]).unwrap());
+            assert_eq!(a.join().unwrap().bodies,[1,2]);
+            assert_eq!(b.join().unwrap().bodies,[0,1,2]);
+        });
+        let (q,_)=retain(&p,&[1],VerifyLimits::default()).unwrap();
+        assert!(q.dependencies.get().is_none());
+        assert_eq!(reachability(&q,&[1]).unwrap().bodies,[0,1,2]);
+    }
 }
