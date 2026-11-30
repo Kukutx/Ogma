@@ -60,7 +60,7 @@ fn fold_body(body:&Body)->Result<Body,Diagnostic>{
         }else{output.push(loc.clone());}
     }
     for loc in &mut output{
-        loc.instruction=match loc.instruction.clone(){Jump(t)=>Jump(remap[t]),JumpFalse(t)=>JumpFalse(remap[t]),other=>other};
+        if let Jump(t)|JumpFalse(t)=&mut loc.instruction{*t=remap[*t];}
     }
     Ok(Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output})
 }
@@ -72,6 +72,37 @@ impl Pass for ControlFlowSimplify{
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
         let bodies=program.bodies().iter().map(simplify).collect::<Result<Vec<_>,_>>()?;
         verify_like(bodies,limits,program)
+    }
+}
+/// Resolve acyclic chains of unconditional jumps in linear time. Cycles
+/// and paths into cycles deliberately keep their original targets, so
+/// nonterminating control flow is not turned into fallthrough or a return.
+fn thread_jumps(code:&mut [Located]){
+    use Instruction::*;
+    #[derive(Clone,Copy)]
+    enum Target{Unknown,Visiting,Resolved(usize),Cyclic}
+    let mut targets=vec![Target::Unknown;code.len()];
+    let mut path=Vec::new();
+    for start in 0..code.len(){
+        if !matches!(targets[start],Target::Unknown){continue;}
+        let mut current=start;
+        let result=loop{
+            match targets[current]{
+                Target::Resolved(target)=>break Target::Resolved(target),
+                Target::Visiting|Target::Cyclic=>break Target::Cyclic,
+                Target::Unknown=>{
+                    targets[current]=Target::Visiting;path.push(current);
+                    if let Jump(next)=code[current].instruction{current=next;}
+                    else{break Target::Resolved(current);}
+                }
+            }
+        };
+        for pc in path.drain(..){targets[pc]=result;}
+    }
+    for loc in code{
+        if let Jump(t)|JumpFalse(t)=&mut loc.instruction{
+            if let Target::Resolved(target)=targets[*t]{*t=target;}
+        }
     }
 }
 fn simplify(body:&Body)->Result<Body,Diagnostic>{
@@ -87,12 +118,15 @@ fn simplify(body:&Body)->Result<Body,Diagnostic>{
             if next<code.len(){code[i].instruction=Jump(next);}
         }
     }
+    thread_jumps(&mut code);
     let graph=Graph::build(&code)?;
     let reachable=graph.reachable()?;
     let mut output=Vec::new();let mut remap=vec![usize::MAX;code.len()];
     for (id,block) in graph.blocks().iter().enumerate(){
         if !reachable[id]{continue;}
-        for i in block.start..block.end{remap[i]=output.len();output.push(code[i].clone());}
+        for (i,loc) in code.iter().enumerate().take(block.end).skip(block.start){
+            remap[i]=output.len();output.push(loc.clone());
+        }
     }
     for loc in &mut output{
         match &mut loc.instruction{
@@ -100,7 +134,7 @@ fn simplify(body:&Body)->Result<Body,Diagnostic>{
             _=>{}
         }
     }
-    Ok(Body{code:output,..body.clone()})
+    Ok(Body{name:body.name.clone(),params:body.params.clone(),result:body.result,slots:body.slots,code:output})
 }
 /// Single default pipeline shared by library and CLI.
 pub fn optimize_default(program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
@@ -142,6 +176,25 @@ mod tests{
         let original=program(1);
         let verified=optimize(&original,&[],limits).unwrap();
         assert!(std::ptr::eq(original.bodies(),verified.bodies()));
+    }
+    #[test]fn jump_threading_handles_long_chains_and_cycles_without_recursion(){
+        use Instruction::*;
+        let span=Span{start:0,end:0};
+        let loc=|instruction|Located{instruction,span};
+        let limits=VerifyLimits::default();
+        let mut code:Vec<_>=(1..50_000).map(|i|loc(Jump(i))).collect();
+        code.push(loc(Push(Value::Int(42))));code.push(loc(Print));code.push(loc(Halt));
+        let p=Program::new(code,0,limits).unwrap();
+        let q=optimize(&p,&[&ControlFlowSimplify],limits).unwrap();
+        assert_eq!(q.instruction_count(),4);
+        assert!(matches!(q.instructions()[0].instruction,Jump(1)));
+        assert!(matches!(q.instructions()[1].instruction,Push(Value::Int(42))));
+        let p=Program::new(vec![loc(Jump(1)),loc(Jump(2)),loc(Jump(1))],0,limits).unwrap();
+        let q=optimize(&p,&[&ControlFlowSimplify],limits).unwrap();
+        assert_eq!(q.instruction_count(),3);
+        for (i,t) in [1,2,1].into_iter().enumerate(){assert!(matches!(q.instructions()[i].instruction,Jump(x) if x==t));}
+        let p=Program::new(vec![loc(Jump(0))],0,limits).unwrap();
+        assert_eq!(optimize_default(&p,limits).unwrap().instruction_count(),1);
     }
     #[test]fn a_transform_can_reduce_input_to_tighter_limits(){
         use ogma_bytecode::Op;
