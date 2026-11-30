@@ -72,8 +72,9 @@ fn decode_instruction(tag:u8,v:u64,nested:bool)->Result<Instruction,Diagnostic>{
     })
 }
 pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
-    let map=program.source_map().map(|m|m.encode()).transpose()?;
-    let mut size=12usize.checked_add(map.as_ref().map_or(0,Vec::len)).ok_or_else(||err("module size overflow"))?;
+    let map=program.source_map();
+    let map_size=map.map(|m|m.encoded_len()).transpose()?.unwrap_or(0);
+    let mut size=12usize.checked_add(map_size).ok_or_else(||err("module size overflow"))?;
     for body in program.bodies(){
         if body.name.len()>MAX_NAME || body.params.len()>128{return Err(err("module metadata exceeds limit"));}
         size=size.checked_add(17).and_then(|n|n.checked_add(body.name.len())).and_then(|n|n.checked_add(body.params.len())).and_then(|n|n.checked_add(body.code.len().checked_mul(17)?)).ok_or_else(||err("module size overflow"))?;
@@ -99,7 +100,7 @@ pub fn encode(program:&Program)->Result<Vec<u8>,Diagnostic>{
             if let Instruction::HostCall(sig)=&loc.instruction{out.extend_from_slice(sig.name.as_bytes());out.extend(sig.params.iter().copied().map(type_code));out.push(type_code(sig.result));}
         }
     }
-    if let Some(map)=map{out.extend_from_slice(&map);}
+    if let Some(map)=map{map.encode_into(&mut out)?;}
     Ok(out)
 }
 struct Reader<'a>{bytes:&'a[u8],pos:usize}
