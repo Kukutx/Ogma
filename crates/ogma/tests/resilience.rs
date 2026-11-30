@@ -39,6 +39,10 @@ fn generated_programs_preserve_values_faults_and_spans_after_optimization(){
         let data=codec::encode(&q).unwrap();
         let restored=codec::decode(&data,VerifyLimits::default()).unwrap();
         let expected=outcome(&p);
+        let compact=ogma::optimizer::optimize_compact(&p,VerifyLimits::default()).unwrap();
+        assert_eq!(outcome(&compact),expected,"compact seed {seed}: {source}");
+        let compact_restored=codec::decode(&codec::encode(&compact).unwrap(),VerifyLimits::default()).unwrap();
+        assert_eq!(outcome(&compact_restored),expected,"compact codec seed {seed}: {source}");
         assert_eq!(outcome(&q),expected,"seed {seed}: {source}");
         assert_eq!(outcome(&restored),expected,"seed {seed}: {source}");
         assert_eq!(codec::encode(&restored).unwrap(),data);
@@ -60,6 +64,9 @@ fn generated_branch_and_loop_programs_preserve_values_and_faults_across_sparse_p
         let p=ogma::compile_named("generated-flow.ogm",&source).unwrap_or_else(|e|panic!("seed {seed}: {e}: {source}"));
         let expected=outcome(&p);
         let limits=VerifyLimits::default();
+        let compact=optimizer::optimize_compact(&p,limits).unwrap();
+        assert_eq!(outcome(&compact),expected,"compact flow seed {seed}: {source}");
+        assert_eq!(outcome(&codec::decode(&codec::encode(&compact).unwrap(),limits).unwrap()),expected);
         for passes in [
             [&SsaConstants as &dyn optimizer::Pass,&ConstantFold,&ControlFlowSimplify],
             [&SsaConditionalConstants as &dyn optimizer::Pass,&ConstantFold,&ControlFlowSimplify],

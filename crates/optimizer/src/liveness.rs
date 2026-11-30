@@ -114,6 +114,23 @@ fn transform(body:&Body,work:&mut usize)->Option<Body>{
     }
     result.slots=slots;Some(result)
 }
+// Changed bodies have already paid for their own instruction copies.
+// Admit the remaining unchanged body materialization before copying any.
+fn finish_changes(program:&Program,limits:VerifyLimits,changes:Vec<Option<Body>>,work:&mut usize)->Result<Program,Diagnostic>{
+    if changes.iter().all(Option::is_none){program.check_limits(limits)?;return Ok(program.clone());}
+    let unchanged=changes.iter().zip(program.bodies()).filter(|(new,_)|new.is_none())
+        .try_fold(0usize,|sum,(_,old)|sum.checked_add(old.code.len()));
+    if unchanged.and_then(|n|charge(work,n)).is_none(){
+        program.check_limits(limits)?;return Ok(program.clone());
+    }
+    let bodies=changes.into_iter().zip(program.bodies()).map(|(new,old)|new.unwrap_or_else(||old.clone())).collect();
+    verify_like(bodies,limits,program)
+}
+fn dead_stores_with_budget(program:&Program,limits:VerifyLimits,mut work:usize)->Result<Program,Diagnostic>{
+    if charge(&mut work,program.bodies().len()).is_none(){program.check_limits(limits)?;return Ok(program.clone());}
+    let changes=program.bodies().iter().map(|body|transform(body,&mut work)).collect();
+    finish_changes(program,limits,changes,&mut work)
+}
 /// Opt-in because physical slot requirements and resource metrics change.
 /// All parameters retain their original indices and type signatures.
 #[derive(Default)]
@@ -121,11 +138,7 @@ pub struct DeadStores;
 impl Pass for DeadStores{
     fn name(&self)->&str{"dead-stores"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
-        let mut work=MAX_WORK;
-        let changes:Vec<_>=program.bodies().iter().map(|body|transform(body,&mut work)).collect();
-        if changes.iter().all(Option::is_none){program.check_limits(limits)?;return Ok(program.clone());}
-        let bodies=changes.into_iter().zip(program.bodies()).map(|(new,old)|new.unwrap_or_else(||old.clone())).collect();
-        verify_like(bodies,limits,program)
+        dead_stores_with_budget(program,limits,MAX_WORK)
     }
 }
 /// Conservative live-interval packing. Live-in/out values cover their
@@ -205,7 +218,11 @@ pub struct SlotPacking;
 impl Pass for SlotPacking{
     fn name(&self)->&str{"slot-packing"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
-        let mut work=MAX_WORK;
+        slot_packing_with_budget(program,limits,MAX_WORK)
+    }
+}
+fn slot_packing_with_budget(program:&Program,limits:VerifyLimits,mut work:usize)->Result<Program,Diagnostic>{
+        if charge(&mut work,program.bodies().len()).is_none(){program.check_limits(limits)?;return Ok(program.clone());}
         let mut changes=Vec::with_capacity(program.bodies().len());
         for (id,body) in program.bodies().iter().enumerate(){
             let changed=if body.slots>body.params.len()&&work>0{
@@ -218,10 +235,7 @@ impl Pass for SlotPacking{
             }else{None};
             changes.push(changed);
         }
-        if changes.iter().all(Option::is_none){program.check_limits(limits)?;return Ok(program.clone());}
-        let bodies=changes.into_iter().zip(program.bodies()).map(|(new,old)|new.unwrap_or_else(||old.clone())).collect();
-        verify_like(bodies,limits,program)
-    }
+        finish_changes(program,limits,changes,&mut work)
 }
 #[cfg(test)]
 mod tests{
@@ -257,6 +271,35 @@ mod tests{
         assert!(pack(body,&types,&mut exact).is_some());assert_eq!(exact,0);
         let mut one_short=consumed-1;
         assert!(pack(body,&types,&mut one_short).is_none());
+    }
+    #[test]fn final_module_copy_is_admitted_by_both_liveness_passes(){
+        use ogma_bytecode::Type;
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let limits=VerifyLimits::default();
+        let p=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:64,
+                code:vec![loc(Instruction::Push(Value::Int(1))),loc(Instruction::Store(0)),loc(Instruction::Halt)]},
+            Body{name:"unchanged".into(),params:vec![],result:Some(Type::Int),slots:0,
+                code:vec![loc(Instruction::Push(Value::Int(2))),loc(Instruction::Return)]},
+        ],limits).unwrap();
+        let body=&p.bodies()[0];
+        let mut work=MAX_WORK;
+        transform(body,&mut work).unwrap();
+        let dead_cost=MAX_WORK-work+2+2;
+        let mut work=MAX_WORK;
+        let types=p.local_types_with_budget(0,&mut work).unwrap();
+        pack(body,&types,&mut work).unwrap();
+        let pack_cost=MAX_WORK-work+2+2;
+        for (pass,cost,slots) in [
+            (dead_stores_with_budget as fn(&Program,VerifyLimits,usize)->Result<Program,Diagnostic>,dead_cost,0),
+            (slot_packing_with_budget,pack_cost,1),
+        ]{
+            let short=pass(&p,limits,cost-1).unwrap();
+            assert!(std::ptr::eq(p.bodies(),short.bodies()));
+            let full=pass(&p,limits,cost).unwrap();
+            assert_eq!(full.bodies()[0].slots,slots);
+            assert_eq!(full.bodies()[1].code.len(),2);
+        }
     }
     #[test]fn exhausted_analysis_keeps_original_body(){
         let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
