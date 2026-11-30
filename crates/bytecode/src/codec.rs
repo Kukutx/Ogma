@@ -113,8 +113,24 @@ impl<'a> Reader<'a>{
     fn u32(&mut self)->Result<usize,Diagnostic>{Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)}
     fn u64(&mut self)->Result<u64,Diagnostic>{Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))}
 }
+const MAX_DECODE_WORK:usize=MAX_MODULE_BYTES+super::verify::MAX_WORK;
 pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
+    let mut work=MAX_DECODE_WORK;
+    decode_with_remaining(bytes,limits,&mut work)
+}
+/// Charge the artifact's encoded size before decoding, then share the
+/// remaining allowance with full module verification. The existing byte
+/// and verifier ceilings still apply independently.
+pub fn decode_with_remaining(bytes:&[u8],limits:VerifyLimits,remaining:&mut usize)->Result<Program,Diagnostic>{
+    let allowance=(*remaining).min(MAX_DECODE_WORK);
+    let mut work=allowance;
+    let result=decode_impl(bytes,limits,&mut work);
+    *remaining-=allowance-work;
+    result
+}
+fn decode_impl(bytes:&[u8],limits:VerifyLimits,work:&mut usize)->Result<Program,Diagnostic>{
     if bytes.len()>MAX_MODULE_BYTES{return Err(err("module size limit exceeded"));}
+    *work=work.checked_sub(bytes.len()).ok_or_else(||err("module decode work limit exceeded"))?;
     let mut r=Reader{bytes,pos:0};
     let magic=r.take(8)?;
     let mapped=magic==MAPPED_MAGIC||magic==NESTED_MAPPED_MAGIC;
@@ -129,17 +145,22 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
     let mut total=0usize;
     let mut string_bytes=0usize;
     let mut host_bytes=0usize;
-    for _ in 0..count{
-        let n=r.u32()?;if n>MAX_NAME{return Err(err("name limit exceeded"));}
+    for index in 0..count{
+        let n=r.u32()?;if n==0||n>MAX_NAME{return Err(err("name limit exceeded"));}
         let name=std::str::from_utf8(r.take(n)?).map_err(|_|err("invalid UTF-8 name"))?.to_owned();
         let n=r.u32()?;if n>128{return Err(err("parameter limit exceeded"));}
         let params=r.take(n)?.iter().map(|t|decode_type(*t,nested)).collect::<Result<Vec<_>,_>>()?;
         let result=match r.byte()?{0=>None,t=>Some(decode_type(t,nested)?)};
         let slots=r.u32()?;if slots>limits.slots{return Err(err("slot limit exceeded"));}
+        if (index==0&&(result.is_some()||!params.is_empty()))||(index!=0&&result.is_none()){
+            return Err(err("invalid body signature"));
+        }
+        if params.len()>slots{return Err(err("parameter slots exceed body capacity"));}
         let n=r.u32()?;
         total=total.checked_add(n).ok_or_else(||err("instruction count overflow"))?;
         if n==0 || total>limits.instructions || n>r.bytes.len().saturating_sub(r.pos)/17{return Err(err("invalid instruction count"));}
-        let mut code=Vec::with_capacity(n);
+        let mut code=Vec::new();
+        code.try_reserve_exact(n).map_err(|_|err("instruction storage capacity exceeded"))?;
         for _ in 0..n{
             let tag=r.byte()?;let payload=r.u64()?;
             let start=r.u32()?;let end=r.u32()?;
@@ -147,7 +168,7 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
             let instruction=if tag==18 {
                 let len=usize::try_from(payload).map_err(|_|err("invalid string length"))?;
                 string_bytes=string_bytes.checked_add(len).ok_or_else(||err("string constant size overflow"))?;
-                if len>super::MAX_STRING_BYTES || string_bytes>8*1024*1024{return Err(err("string constant limit exceeded"));}
+                if len>super::MAX_STRING_BYTES || string_bytes>super::MAX_MODULE_STRING_BYTES{return Err(err("string constant limit exceeded"));}
                 let s=std::str::from_utf8(r.take(len)?).map_err(|_|err("invalid UTF-8 string"))?;
                 let value=if let Some(value)=strings.get(s){Arc::clone(value)}else{
                     let value:Arc<str>=s.into();
@@ -158,7 +179,7 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
             }else if tag==22{
                 let len=(payload as u32) as usize;let count=(payload>>32) as usize;
                 if len==0||len>256||count>128{return Err(err("invalid host signature size"));}
-                host_bytes=host_bytes.checked_add(len+count+1).filter(|n|*n<=8*1024*1024).ok_or_else(||err("host signature budget exceeded"))?;
+                host_bytes=host_bytes.checked_add(len+count+1).filter(|n|*n<=super::MAX_MODULE_HOST_BYTES).ok_or_else(||err("host signature budget exceeded"))?;
                 let name=std::str::from_utf8(r.take(len)?).map_err(|_|err("invalid host name"))?;
                 let params=r.take(count)?.iter().map(|t|decode_type(*t,nested)).collect::<Result<Vec<_>,_>>()?;
                 let result=decode_type(r.byte()?,nested)?;
@@ -180,10 +201,10 @@ pub fn decode(bytes:&[u8],limits:VerifyLimits)->Result<Program,Diagnostic>{
     }
     if mapped{
         let map=ogma_diagnostics::source_map::SourceMap::decode(&bytes[r.pos..])?;
-        Program::module(bodies,limits)?.with_source_map(map)
+        Program::module_with_remaining(bodies,limits,work)?.with_source_map(map)
     }else{
         if r.pos!=bytes.len(){return Err(err("trailing module bytes"));}
-        Program::module(bodies,limits)
+        Program::module_with_remaining(bodies,limits,work)
     }
 }
 pub struct BinaryBackend;
@@ -197,6 +218,29 @@ impl Backend for BinaryBackend{
 mod shared_tests{
     use super::*;
     use std::sync::Arc;
+    #[test]fn decode_and_verification_share_exact_remaining_budget(){
+        let span=Span{start:0,end:0};
+        let limits=VerifyLimits::default();
+        let p=Program::new(vec![Located{instruction:Instruction::Halt,span}],0,limits).unwrap();
+        let bytes=encode(&p).unwrap();
+        let mut short=bytes.len()-1;
+        assert!(decode_with_remaining(&bytes,limits,&mut short).unwrap_err().message.contains("decode work"));
+        assert_eq!(short,bytes.len()-1);
+        let mut work=1024;
+        assert_eq!(encode(&decode_with_remaining(&bytes,limits,&mut work).unwrap()).unwrap(),bytes);
+        let cost=1024-work;assert!(cost>bytes.len());
+        let mut exact=cost*2;
+        for _ in 0..2{assert!(decode_with_remaining(&bytes,limits,&mut exact).is_ok());}
+        assert_eq!(exact,0);
+        let mut one_short=cost-1;
+        assert!(decode_with_remaining(&bytes,limits,&mut one_short).is_err());
+        let mut bad=bytes;
+        // First body name starts at 16; the result type follows its
+        // bytes and four-byte parameter count.
+        let name=u32::from_le_bytes(bad[12..16].try_into().unwrap()) as usize;
+        bad[20+name]=1;
+        assert!(decode(&bad,limits).unwrap_err().message.contains("invalid body signature"));
+    }
     #[test]fn repeated_strings_and_signatures_share_backing_across_bodies(){
         let span=Span{start:0,end:0};
         let loc=|instruction|Located{instruction,span};
