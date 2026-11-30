@@ -80,3 +80,5 @@ Embedders can invoke an individual verified function through `vm::Session::invok
 On Linux, `ogma exec-limited program.ogmb 5000` additionally enforces OS address-space, CPU, core/file-size and descriptor limits using `/usr/bin/prlimit` (util-linux). It fails on unsupported platforms instead of falling back. This is not a filesystem/network sandbox.
 
 Independent artifacts can be linked with `ogma link main.ogmb linked.ogmb --library math math.ogmb --bind twice math twice`. Bindings are explicit and type-checked; library entry code is not executed. Build/link publish completed files without overwriting existing destinations (requires hard-link support on the output filesystem).
+
+Use `ogma build-compact main.ogm main.ogmb` to explicitly enable the compact optimization pipeline (dead stores, pure discarded operations, typed local-slot packing). Default `build-opt` behavior is unchanged.

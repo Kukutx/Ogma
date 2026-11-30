@@ -152,7 +152,18 @@ fn simplify(body:&Body)->Result<Body,Diagnostic>{
 /// Opt-in compact pipeline. Unlike the default pipeline this also changes
 /// physical local-slot requirements and removes discarded pure operations.
 pub fn optimize_compact(program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
-    optimize(program,&[&ConstantFold,&ControlFlowSimplify,&DeadStores,&DiscardPure,&SlotPacking],limits)
+    // Built-in compact passes never increase the input's verified resource
+    // bounds. Permit intermediates up to those bounds, then enforce the
+    // caller's requested final limits. The generic optimize API deliberately
+    // retains its stricter per-pass contract for arbitrary third-party passes.
+    let intermediate=VerifyLimits{
+        instructions:program.instruction_count().max(limits.instructions),
+        slots:program.max_slots().max(limits.slots),
+        stack:program.max_stack().max(limits.stack),
+    };
+    let result=optimize(program,&[&ConstantFold,&ControlFlowSimplify,&DeadStores,&DiscardPure,&SlotPacking],intermediate)?;
+    result.check_limits(limits)?;
+    Ok(result)
 }
 /// Single default pipeline shared by library and CLI.
 pub fn optimize_default(program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
@@ -213,6 +224,20 @@ mod tests{
         for (i,t) in [1,2,1].into_iter().enumerate(){assert!(matches!(q.instructions()[i].instruction,Jump(x) if x==t));}
         let p=Program::new(vec![loc(Jump(0))],0,limits).unwrap();
         assert_eq!(optimize_default(&p,limits).unwrap().instruction_count(),1);
+    }
+    #[test]fn compact_pipeline_checks_final_limits_after_all_reductions(){
+        use Instruction::*;
+        let span=Span{start:0,end:0};
+        let p=Program::new(vec![
+            Push(Value::Int(7)),Store(0),Load(0),Print,
+            Push(Value::Int(9)),Store(1),Load(1),Print,Halt,
+        ].into_iter().map(|instruction|Located{instruction,span}).collect(),2,VerifyLimits::default()).unwrap();
+        let limits=VerifyLimits{instructions:5,slots:0,stack:1};
+        let q=optimize_compact(&p,limits).unwrap();
+        assert_eq!((q.instruction_count(),q.slot_count(),q.max_stack()),(5,0,1));
+        assert!(optimize_compact(&p,VerifyLimits{instructions:4,..limits}).is_err());
+        assert!(optimize_compact(&p,VerifyLimits{stack:0,..limits}).is_err());
+        assert!(optimize(&p,&[&ConstantFold,&DeadStores],limits).is_err());
     }
     #[test]fn a_transform_can_reduce_input_to_tighter_limits(){
         use ogma_bytecode::Op;

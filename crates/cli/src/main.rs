@@ -24,7 +24,7 @@ impl ogma::modules::ModuleResolver for DirectoryResolver{
 }
 fn entry()->Result<(),Box<dyn std::error::Error>>{
     let args:Vec<String>=std::env::args().skip(1).collect();
-    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|exec|exec-isolated|exec-limited> <file|-> [fuel|output|timeout-ms]; ogma link <entry> <output> [--library NAME FILE] [--bind IMPORT NAME FUNCTION]")?.as_str();
+    let command=args.first().ok_or("usage: ogma <check|emit|run|build|build-opt|build-compact|exec|exec-isolated|exec-limited> <file|-> [fuel|output|timeout-ms]; ogma link <entry> <output> [--library NAME FILE] [--bind IMPORT NAME FUNCTION]")?.as_str();
     if command=="link"{return linking::run(&args[1..]);}
     let path=args.get(1).ok_or("missing input path")?;
     if args.len()>3{return Err("unexpected argument".into());}
@@ -43,7 +43,7 @@ fn entry()->Result<(),Box<dyn std::error::Error>>{
         for value in ogma::vm::execute(&program,fuel).map_err(|e|match program.source_map(){Some(map)=>map.annotate(e),None=>e})?.output{writeln!(stdout,"{value}")?;}
         return Ok(());
     }
-    if !matches!(command,"check"|"emit"|"run"|"build"|"build-opt"){return Err("unknown command".into());}
+    if !matches!(command,"check"|"emit"|"run"|"build"|"build-opt"|"build-compact"){return Err("unknown command".into());}
     let bytes=read(path,ogma::MAX_SOURCE_BYTES)?;
     let source=std::str::from_utf8(&bytes)?;
     let (program,sources)=if path=="-"{
@@ -58,12 +58,16 @@ fn entry()->Result<(),Box<dyn std::error::Error>>{
         (program,Some(map))
     };
     let annotate=|e:ogma::Diagnostic|match &sources{Some(map)=>map.annotate(e),None=>e};
-    let program=if command=="build-opt"{ogma::optimizer::optimize_default(&program,VerifyLimits::default()).map_err(annotate)?}else{program};
+    let program=match command{
+        "build-opt"=>ogma::optimizer::optimize_default(&program,VerifyLimits::default()).map_err(annotate)?,
+        "build-compact"=>ogma::optimizer::optimize_compact(&program,VerifyLimits::default()).map_err(annotate)?,
+        _=>program,
+    };
     match command{
         "check" if args.len()==2=>println!("OK"),
         "emit" if args.len()==2=>print!("{}",TextBackend.emit(&program)?),
         "run"=>{let fuel=args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(1_000_000);for value in ogma::vm::execute(&program,fuel).map_err(annotate)?.output{println!("{value}");}},
-        "build"|"build-opt"=>{let output=args.get(2).ok_or("missing output module path")?;let artifact=codec::encode(&program)?;
+        "build"|"build-opt"|"build-compact"=>{let output=args.get(2).ok_or("missing output module path")?;let artifact=codec::encode(&program)?;
             publish::new_file(std::path::Path::new(output),&artifact)?;
         },
         _=>return Err("unexpected argument".into()),
