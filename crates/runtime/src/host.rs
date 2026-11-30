@@ -1,5 +1,7 @@
 //! Explicit capabilities. A registered signature must match the bytecode exactly.
-use ogma_bytecode::{HostSignature,Value,MAX_STRING_BYTES};
+use ogma_bytecode::{HostSignature,Value,MAX_STRING_BYTES,Program,Instruction,link};
+use ogma_diagnostics::{Diagnostic,Span};
+use crate::{Session,Limits,OutputSink};
 use std::collections::BTreeMap;
 pub trait Host{
     fn call(&mut self,signature:&HostSignature,args:&[Value])->Result<Value,String>;
@@ -17,6 +19,39 @@ impl<'a> Registry<'a>{
         if !signature.valid()||self.entries.contains_key(&signature.name){return Err("invalid or duplicate host capability".into());}
         if self.entries.len()>=4096{return Err("host registry capacity exceeded".into());}
         self.entries.insert(signature.name.clone(),(signature,Box::new(callback)));Ok(())
+    }
+    /// Validate every structural host dependency before execution. This
+    /// does not call callbacks and does not grant any new capability.
+    pub fn validate(&self,program:&Program,roots:&[usize])->Result<(),Diagnostic>{
+        let required=link::dependencies(program,roots)?;
+        for sig in &required.hosts{
+            let reason=match self.entries.get(&sig.name){
+                None=>"host capability not registered",
+                Some((expected,_)) if expected!=sig.as_ref()=>"host signature mismatch",
+                _=>continue,
+            };
+            let span=required.bodies.iter().find_map(|&id|program.bodies()[id].code.iter().find_map(|loc|{
+                if matches!(&loc.instruction,Instruction::HostCall(s) if s.name==sig.name){Some(loc.span)}else{None}
+            })).unwrap_or(Span{start:0,end:0});
+            let diagnostic=Diagnostic::new(span,format!("{reason}: {}",sig.name));
+            return Err(match program.source_map(){Some(map)=>map.annotate(diagnostic),None=>diagnostic});
+        }
+        Ok(())
+    }
+    /// Prepare a session only after its complete structural dependency
+    /// closure is registered. The mutable borrow freezes registry changes
+    /// until the returned session is dropped.
+    pub fn prepare<'p,'h,S:OutputSink+?Sized>(&'h mut self,program:&'p Program,limits:Limits,sink:&'h mut S)->Result<Session<'p,'h,S,Self>,Diagnostic>{
+        self.validate(program,&[0])?;
+        Session::new(program,limits,sink,self)
+    }
+    /// Prepare a directly invoked function; module entry is not a root.
+    pub fn prepare_function<'p,'h,S:OutputSink+?Sized>(&'h mut self,program:&'p Program,body:usize,args:&[Value],limits:Limits,sink:&'h mut S)->Result<Session<'p,'h,S,Self>,Diagnostic>{
+        if program.bodies().get(body).is_none_or(|b|b.result.is_none()){
+            return Err(Diagnostic::new(Span{start:0,end:0},"invalid function body"));
+        }
+        self.validate(program,&[body])?;
+        Session::invoke(program,body,args,limits,sink,self)
     }
 }
 impl Host for Registry<'_>{

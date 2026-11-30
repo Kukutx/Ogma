@@ -89,12 +89,21 @@ pub struct Reachability{
 /// Body zero is always retained; additional roots preserve independently
 /// callable functions. No call graph recursion on the host stack.
 pub fn reachability(program:&Program,roots:&[usize])->Result<Reachability,Diagnostic>{
+    closure(program,roots,true)
+}
+/// Analyze exactly the supplied roots, without implicitly adding module
+/// entry. Used for direct invocation capability checks. Like reachability,
+/// includes structural references in dead blocks of retained bodies.
+pub fn dependencies(program:&Program,roots:&[usize])->Result<Reachability,Diagnostic>{
+    closure(program,roots,false)
+}
+fn closure(program:&Program,roots:&[usize],entry:bool)->Result<Reachability,Diagnostic>{
     if roots.len()>4096{return Err(error("retained root count exceeded"));}
     let mut seen=vec![false;program.bodies().len()];
     let mut pending=Vec::new();
     // Mark on insertion, not removal, so repeated edges never grow the queue
     // beyond the number of bodies.
-    for id in std::iter::once(0).chain(roots.iter().copied()){
+    for id in entry.then_some(0).into_iter().chain(roots.iter().copied()){
         let present=seen.get_mut(id).ok_or_else(||error("invalid retained function"))?;
         if !*present{*present=true;pending.push(id);}
     }

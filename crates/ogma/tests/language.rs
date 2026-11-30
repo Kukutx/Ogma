@@ -716,3 +716,33 @@ fn dead_store_analysis_preserves_faults_calls_and_loop_carried_values(){
     let q=optimizer::optimize(&p,&[&DeadStores],VerifyLimits{slots:0,..limits}).unwrap();
     assert_eq!(q.slot_count(),0);
 }
+
+
+#[test]
+fn registry_preflight_is_transitive_exact_and_excludes_uninvoked_entry(){
+    use ogma::{bytecode::{HostSignature,Type,Value},vm::{Limits,Progress,host::Registry}};
+    let p=ogma::compile_named("capabilities.ogm","extern fn missing()->int; extern fn allowed(n:int)->int; fn helper()->int = missing(); fn good(n:int)->int = allowed(n); print(1); print(helper());").unwrap();
+    let good=p.bodies().iter().position(|b|b.name=="good").unwrap();
+    let mut host=Registry::new();let mut calls=0;
+    host.register(HostSignature{name:"allowed".into(),params:vec![Type::Int],result:Type::Int},|args|{
+        calls+=1;Ok(args[0].clone())
+    }).unwrap();
+    let mut out=Vec::new();
+    let e=host.prepare(&p,Limits::default(),&mut out).err().unwrap();
+    assert!(e.message.contains("missing"));assert!(e.message.contains("capabilities.ogm"));
+    assert!(out.is_empty());
+    let mut s=host.prepare_function(&p,good,&[Value::Int(42)],Limits::default(),&mut out).unwrap();
+    assert_eq!(s.run_slice(100),Ok(Progress::Halted));assert_eq!(s.result(),Some(&Value::Int(42)));
+    drop(s);assert!(out.is_empty());drop(host);assert_eq!(calls,1);
+    let mut host=Registry::new();
+    host.register(HostSignature{name:"missing".into(),params:vec![],result:Type::Bool},|_|Ok(Value::Bool(true))).unwrap();
+    let e=host.prepare(&p,Limits::default(),&mut out).err().unwrap();
+    assert!(e.message.contains("signature mismatch"));assert!(out.is_empty());
+    let mut host=Registry::new();
+    host.register(HostSignature{name:"missing".into(),params:vec![],result:Type::Int},|_|Ok(Value::Int(7))).unwrap();
+    // Unused functions do not impose ambient requirements.
+    let mut s=host.prepare(&p,Limits::default(),&mut out).unwrap();
+    assert_eq!(s.run_slice(100),Ok(Progress::Halted));drop(s);
+    assert_eq!(out,vec![Value::Int(1),Value::Int(7)]);
+    assert!(host.prepare_function(&p,0,&[],Limits::default(),&mut out).is_err());
+}
