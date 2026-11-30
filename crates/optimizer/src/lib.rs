@@ -1,6 +1,8 @@
 //! Pluggable verified-bytecode optimization passes.
 use ogma_bytecode::{eval,Body,Instruction,Located,Program,VerifyLimits};
 use ogma_diagnostics::Diagnostic;
+mod propagation;
+pub use propagation::ConstantPropagation;
 pub trait Pass {
     fn name(&self)->&str;
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>;
@@ -28,7 +30,14 @@ pub struct ConstantFold;
 impl Pass for ConstantFold{
     fn name(&self)->&str{"constant-fold"}
     fn transform(&self,program:&Program,limits:VerifyLimits)->Result<Program,Diagnostic>{
-        let bodies=program.bodies().iter().map(fold_body).collect::<Result<Vec<_>,_>>()?;
+        let mut work=propagation::MAX_WORK;
+        let bodies=program.bodies().iter().map(|body|{
+            let changes=propagation::replacements(body,program.bodies(),&mut work).unwrap_or_default();
+            if changes.is_empty(){return fold_body(body);}
+            let mut body=body.clone();
+            for (pc,value) in changes{body.code[pc].instruction=Instruction::Push(value.value());}
+            fold_body(&body)
+        }).collect::<Result<Vec<_>,_>>()?;
         verify_like(bodies,limits,program)
     }
 }

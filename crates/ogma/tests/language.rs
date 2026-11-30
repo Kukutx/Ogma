@@ -641,3 +641,29 @@ fn function_retention_remaps_recursion_and_audits_external_capabilities(){
     assert!(link::retain(&p,&[usize::MAX],limits).is_err());
     assert!(link::retain(&p,&[],VerifyLimits{instructions:1,..limits}).is_err());
 }
+
+#[test]
+fn constant_propagation_respects_branch_joins_loops_and_faults(){
+    use ogma::{bytecode::{Instruction,VerifyLimits,codec},optimizer::{self,ConstantPropagation},vm};
+    let p=compile("fn choose(b:bool)->int {let mut x=1; if b {x=7;} else {x=7;} return x+1;} print(choose(true));print(choose(false));").unwrap();
+    let limits=VerifyLimits::default();
+    let q=optimizer::optimize(&p,&[&ConstantPropagation],limits).unwrap();
+    let f=q.bodies().iter().find(|b|b.name=="choose").unwrap();
+    assert!(matches!(f.code.iter().find(|l|matches!(l.instruction,Instruction::Binary(_))).unwrap().instruction,Instruction::Binary(_)));
+    assert_eq!(f.code.iter().filter(|l|matches!(l.instruction,Instruction::Load(_))).count(),1);
+    let opt=optimizer::optimize_default(&p,limits).unwrap();
+    assert_eq!(vm::execute(&opt,1000).unwrap().output,vec![Value::Int(8),Value::Int(8)]);
+    assert!(opt.instruction_count()<p.instruction_count());
+    for src in [
+        "fn f(b:bool)->int {let mut x=0;if b {x=1;} else {x=2;}return x;}print(f(true));print(f(false));",
+        "let mut x=0;while x<8 {x=x+1;}print(x);",
+        "let a=0;print(1/a);",
+        "let a=9223372036854775807;print(a+1);",
+        "fn f(b:bool)->float {let mut x=0.0;if b {x=-0.0;}return x;}print(f(true));print(f(false));",
+    ]{
+        let p=compile(src).unwrap();let q=optimizer::optimize_default(&p,limits).unwrap();
+        let q=codec::decode(&codec::encode(&q).unwrap(),limits).unwrap();
+        let outcome=|p:&ogma::bytecode::Program|vm::execute(p,1000).map(|r|r.output.iter().map(ToString::to_string).collect::<Vec<_>>());
+        assert_eq!(outcome(&p),outcome(&q),"{src}");
+    }
+}
