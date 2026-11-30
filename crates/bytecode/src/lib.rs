@@ -11,6 +11,10 @@ pub use ogma_syntax::parser::{Op, Value, Type, Scalar, Array, MAX_STRING_BYTES, 
 /// Logical encoded constant budgets, shared by codegen and verification.
 pub const MAX_MODULE_STRING_BYTES:usize=8*1024*1024;
 pub const MAX_MODULE_HOST_BYTES:usize=8*1024*1024;
+/// Shared frontend, linker and artifact metadata ceilings.
+pub const MAX_BODY_NAME_BYTES:usize=4096;
+pub const MAX_MODULE_BODIES:usize=4096;
+pub const MAX_HOST_NAME_BYTES:usize=256;
 #[derive(Debug, Clone)]
 pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op), Binary(Op), Jump(usize), JumpFalse(usize), Pop, Print, Call(usize), Return, Trap, Halt, MakeArray(Scalar,usize), MakeNestedArray(Type,usize), Index, Length, HostCall(std::sync::Arc<HostSignature>) }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -21,7 +25,7 @@ impl HostSignature{
     }
     /// Syntax and length shared by host signatures and explicit import bindings.
     pub fn valid_name(name:&str)->bool{
-        !name.is_empty()&&name.len()<=256&&name.split('.').all(|part|{
+        !name.is_empty()&&name.len()<=MAX_HOST_NAME_BYTES&&name.split('.').all(|part|{
             let mut b=part.bytes();b.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&b.all(|c|c.is_ascii_alphanumeric()||c==b'_')
         })
     }
@@ -64,7 +68,7 @@ impl Program {
     }
     fn module_impl(bodies:Vec<Body>,limits:VerifyLimits,work:&mut usize)->Result<Self,Diagnostic>{
         let span = Span { start: 0, end: 0 };
-        if bodies.is_empty() || bodies.len() > 4096 || bodies[0].result.is_some() || !bodies[0].params.is_empty() {
+        if bodies.is_empty() || bodies.len() > MAX_MODULE_BODIES || bodies[0].result.is_some() || !bodies[0].params.is_empty() {
             return Err(Diagnostic::new(span, "invalid module entry"));
         }
         let mut total = 0usize;
@@ -78,7 +82,7 @@ impl Program {
         // Preflight the aggregate body metadata before any instruction scan.
         for (index, body) in bodies.iter().enumerate() {
             total = total.checked_add(body.code.len()).ok_or_else(|| Diagnostic::new(span, "instruction count overflow"))?;
-            if total > limits.instructions || body.slots > limits.slots || body.params.len() > 128 || body.name.len()>4096 || body.name.is_empty() || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
+            if total > limits.instructions || body.slots > limits.slots || body.params.len() > 128 || body.name.len()>MAX_BODY_NAME_BYTES || body.name.is_empty() || body.params.len() > body.slots || body.code.is_empty() || (index != 0 && body.result.is_none()) {
                 return Err(Diagnostic::new(span, "invalid body or bytecode size limit"));
             }
             max_slots=max_slots.max(body.slots);

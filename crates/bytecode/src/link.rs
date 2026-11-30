@@ -59,7 +59,7 @@ pub fn link_scoped_with_remaining(entry:&Program,libraries:&[Library<'_>],bindin
     result
 }
 fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterator<Item=(Scope,&'b Binding<'a>)>,scoped:bool,limits:VerifyLimits,work:&mut usize)->Result<Program,Diagnostic> where 'a:'b{
-    if libraries.len()>4095{return Err(error("link metadata capacity exceeded"));}
+    if libraries.len()>=crate::MAX_MODULE_BODIES{return Err(error("link metadata capacity exceeded"));}
     charge(work,libraries.len())?;
     let mapped=entry.source_map().is_some();
     let mut names=BTreeSet::new();
@@ -72,7 +72,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
         charge(work,lib.namespace.len())?;
         if lib.program.source_map().is_some()!=mapped{return Err(error("cannot link mixed mapped and unmapped modules"));}
         bases.push(count-1);
-        count=count.checked_add(lib.program.bodies().len()-1).filter(|n|*n<=4096).ok_or_else(||error("linked body limit exceeded"))?;
+        count=count.checked_add(lib.program.bodies().len()-1).filter(|n|*n<=crate::MAX_MODULE_BODIES).ok_or_else(||error("linked body limit exceeded"))?;
         instructions=instructions.checked_add(lib.program.instruction_count()-lib.program.instructions().len())
             .filter(|n|*n<=limits.instructions).ok_or_else(||error("linked instruction limit exceeded"))?;
     }
@@ -112,7 +112,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
         };
         for original in program.bodies().iter().skip(skip){
             let name_len=original.name.len()+if namespace.is_empty(){0}else{namespace.len()+1};
-            if name_len>4096{return Err(error("linked body name limit exceeded"));}
+            if name_len>crate::MAX_BODY_NAME_BYTES{return Err(error("linked body name limit exceeded"));}
             charge(work,name_len)?;
             let name=if namespace.is_empty(){original.name.clone()}else{format!("{namespace}.{}",original.name)};
             if !names.insert(name.clone()){return Err(error("duplicate linked body name"));}

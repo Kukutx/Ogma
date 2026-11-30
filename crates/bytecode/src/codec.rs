@@ -5,7 +5,7 @@ const MAGIC:&[u8;8]=b"OGMBC\x04\x00\x00";
 const MAPPED_MAGIC:&[u8;8]=b"OGMBC\x05\x00\x00";
 const NESTED_MAGIC:&[u8;8]=b"OGMBC\x06\x00\x00";
 const NESTED_MAPPED_MAGIC:&[u8;8]=b"OGMBC\x07\x00\x00";
-const MAX_NAME:usize=4096;
+const MAX_NAME:usize=crate::MAX_BODY_NAME_BYTES;
 // Per-decode caches are bounded independently of the artifact instruction count.
 // Keys borrow the input, so distinct values do not require a second owned copy.
 const MAX_SHARED_CONSTANTS:usize=4096;
@@ -137,7 +137,7 @@ fn decode_impl(bytes:&[u8],limits:VerifyLimits,work:&mut usize)->Result<Program,
     let nested=magic==NESTED_MAGIC||magic==NESTED_MAPPED_MAGIC;
     if !mapped&&!nested&&magic!=MAGIC{return Err(err("invalid module magic or version"));}
     let count=r.u32()?;
-    if !(1..=4096).contains(&count){return Err(err("invalid body count"));}
+    if !(1..=crate::MAX_MODULE_BODIES).contains(&count){return Err(err("invalid body count"));}
     use std::{collections::HashMap,sync::Arc};
     let mut strings:HashMap<&str,Arc<str>>=HashMap::new();
     let mut signatures:HashMap<&str,Arc<super::HostSignature>>=HashMap::new();

@@ -43,14 +43,12 @@ pub fn compile_with_limits(stmts:&[Stmt],limits:VerifyLimits)->Result<Program,Di
     let mut declarations = Vec::new();
     for s in stmts {
         if let StmtKind::Function(name, params, result, _) = &s.kind {
-            if declarations.len()>=4095{return Err(Diagnostic::new(s.span,"function body limit exceeded"));}
+            if declarations.len()>=ogma_bytecode::MAX_MODULE_BODIES-1{return Err(Diagnostic::new(s.span,"function body limit exceeded"));}
             if params.len()>limits.slots{return Err(Diagnostic::new(s.span,"local slot limit exceeded"));}
             let signature = Signature::Internal { id: declarations.len()+1, params: params.iter().map(|(_,t)|*t).collect::<Vec<_>>().into(), result:*result };
             if signatures.insert(name.clone(),signature).is_some() { return Err(Diagnostic::new(s.span,"duplicate function")); }
             declarations.push(s);
         } else if let StmtKind::External(name,params,result)=&s.kind {
-            let mut names=std::collections::HashSet::new();
-            if params.iter().any(|(n,_)|!names.insert(n)){return Err(Diagnostic::new(s.span,"duplicate parameter"));}
             let host=ogma_bytecode::HostSignature{name:name.clone(),params:params.iter().map(|(_,t)|*t).collect(),result:*result};
             if !host.valid(){return Err(Diagnostic::new(s.span,"invalid host signature"));}
             let signature=Signature::External(Arc::new(host));

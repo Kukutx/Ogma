@@ -40,8 +40,8 @@ impl AstBudget{
         validate_inner(stmts,&mut next,prefix)?;
         *self=next;Ok(())
     }
-    fn qualified_name(&mut self,name:&str,prefix:usize,s:Span)->Result<(),Diagnostic>{
-        if name.len().checked_add(prefix).is_none_or(|n|n>ogma_syntax::MAX_SOURCE_BYTES){
+    fn qualified_name(&mut self,name:&str,prefix:usize,max:usize,s:Span)->Result<(),Diagnostic>{
+        if name.len().checked_add(prefix).is_none_or(|n|n>max){
             return Err(error(s,"AST identifier size limit exceeded"));
         }
         self.name(name,true,s)?;
@@ -72,7 +72,11 @@ impl AstBudget{
     fn params(&mut self,params:&[(String,ogma_syntax::parser::Type)],s:Span)->Result<(),Diagnostic>{
         if params.len()>128{return Err(error(s,"parameter limit exceeded"));}
         self.nodes(params.len(),s)?;
-        for (name,_) in params{self.name(name,false,s)?;}
+        let mut names=std::collections::BTreeSet::new();
+        for (name,_) in params{
+            self.name(name,false,s)?;
+            if !names.insert(name){return Err(error(s,"duplicate parameter"));}
+        }
         Ok(())
     }
 }
@@ -103,11 +107,11 @@ fn validate_inner(stmts:&[Stmt],budget:&mut AstBudget,prefix:usize)->Result<(),D
                 match &s.kind{
                     StmtKind::Block(items)=>{for child in items.iter().rev(){push(&mut pending,budget,Node::Statement(child,d+1))?;}}
                     StmtKind::Function(name,params,_,body)=>{
-                        budget.qualified_name(name,prefix,s.span)?;budget.params(params,s.span)?;
+                        budget.qualified_name(name,prefix,ogma_bytecode::MAX_BODY_NAME_BYTES,s.span)?;budget.params(params,s.span)?;
                         push(&mut pending,budget,Node::Statement(body,d+1))?;
                     }
                     StmtKind::External(name,params,_)=>{
-                        budget.qualified_name(name,prefix,s.span)?;budget.params(params,s.span)?;
+                        budget.qualified_name(name,prefix,ogma_bytecode::MAX_HOST_NAME_BYTES,s.span)?;budget.params(params,s.span)?;
                     }
                     StmtKind::If(cond,yes,no)=>{
                         if let Some(no)=no{push(&mut pending,budget,Node::Statement(no,d+1))?;}
@@ -144,7 +148,7 @@ fn validate_inner(stmts:&[Stmt],budget:&mut AstBudget,prefix:usize)->Result<(),D
                     ExprKind::Literal(v)=>budget.value(v,e.span)?,
                     ExprKind::Name(name)=>budget.name(name,false,e.span)?,
                     ExprKind::Call(name,args)=>{
-                        budget.qualified_name(name,if name.contains('.') {0}else{prefix},e.span)?;
+                        budget.qualified_name(name,if name.contains('.') {0}else{prefix},ogma_bytecode::MAX_BODY_NAME_BYTES,e.span)?;
                         if args.len()>128{return Err(error(e.span,"argument limit exceeded"));}
                         for a in args.iter().rev(){push(&mut pending,budget,Node::Expression(a,d+1))?;}
                     }
@@ -203,6 +207,27 @@ mod tests{
         assert_eq!((budget.nodes,budget.text),(2,3));
         budget.admit(&[call("a.f")],"mod").unwrap();
         assert_eq!((budget.nodes,budget.text),(0,0));
+    }
+    #[test]fn declarations_admit_final_qualified_name_and_unique_parameters(){
+        let span=Span{start:0,end:0};
+        let make=|name:String|Stmt{span,kind:StmtKind::Function(name,vec![],ogma_syntax::parser::Type::Int,
+            Box::new(Stmt{span,kind:StmtKind::Return(Expr::new(ExprKind::Literal(Value::Int(1)),span).unwrap())}))};
+        let max=ogma_bytecode::MAX_BODY_NAME_BYTES;
+        let mut budget=AstBudget::default();
+        assert!(budget.admit(&[make("x".repeat(max-2))],"m").is_ok());
+        let before=(budget.nodes,budget.text);
+        assert!(budget.admit(&[make("x".repeat(max-1))],"m").unwrap_err().message.contains("identifier size"));
+        assert_eq!((budget.nodes,budget.text),before);
+        let external=Stmt{span,kind:StmtKind::External("x".repeat(ogma_bytecode::MAX_HOST_NAME_BYTES),vec![],ogma_syntax::parser::Type::Int)};
+        assert!(budget.admit(core::slice::from_ref(&external),"").is_ok());
+        assert!(budget.admit(&[external],"m").is_err());
+        let mut duplicate=make("f".into());
+        if let StmtKind::Function(_,params,_,_)=&mut duplicate.kind{
+            params.extend([("a".into(),ogma_syntax::parser::Type::Int),("a".into(),ogma_syntax::parser::Type::Int)]);
+        }
+        let limits=ogma_bytecode::VerifyLimits{instructions:0,..ogma_bytecode::VerifyLimits::default()};
+        assert!(crate::compile_with_limits(&[duplicate],limits).unwrap_err().message.contains("duplicate parameter"));
+        assert!(crate::compile_with_limits(&[make("x".repeat(max+1))],limits).unwrap_err().message.contains("identifier size"));
     }
     #[test]fn metadata_counts_even_when_it_generates_no_bytecode(){
         use ogma_syntax::parser::Type;

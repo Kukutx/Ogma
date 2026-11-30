@@ -45,7 +45,7 @@ pub fn run(args:&[String])->Result<(),Error>{
     let validate=|import:&str,name:&str,function:&str|->Result<(),Error>{
         if !HostSignature::valid_name(import){return Err("invalid import binding name".into());}
         if !names.contains(name){return Err("unknown binding library".into());}
-        if function.is_empty()||function.len()>4096{return Err("invalid binding function name".into());}
+        if function.is_empty()||function.len()>ogma::bytecode::MAX_BODY_NAME_BYTES{return Err("invalid binding function name".into());}
         Ok(())
     };
     for &(import,name,function) in &binds{
