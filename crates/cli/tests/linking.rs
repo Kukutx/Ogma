@@ -61,3 +61,28 @@ fn cli_scoped_link_resolves_distinct_imports_without_global_fallback(){
     let mut unknown=args;unknown[2]=bad.to_str().unwrap();unknown[13]="missing";
     assert!(!command(&unknown).status.success());assert!(!bad.exists());
 }
+
+#[test]
+fn invalid_link_metadata_fails_before_reading_any_artifact(){
+    let missing=std::env::temp_dir().join(format!("ogma-link-missing-{}",std::process::id()));
+    assert!(!missing.exists());
+    let input=missing.to_str().unwrap();
+    for (extra,expected) in [
+        (vec!["--library","bad/name",input],"invalid library namespace"),
+        (vec!["--bind","f","missing","f"],"unknown binding library"),
+        (vec!["--library","lib",input,"--bind","bad/name","lib","f"],"invalid import binding name"),
+        (vec!["--library","lib",input,"--bind","f","lib",""],"invalid binding function name"),
+        (vec!["--library","lib",input,"--bind","f","lib","f","--bind","f","lib","g"],"duplicate import binding"),
+        (vec!["--library","lib",input,"--bind-from","missing","f","lib","f"],"unknown binding importer"),
+        (vec!["--library","lib",input,"--bind-from","@entry","f","lib","f","--bind-from","@entry","f","lib","g"],"duplicate import binding"),
+    ]{
+        let mut args=vec!["link",input,"output.ogmb"];args.extend(extra);
+        let out=command(&args);
+        assert_eq!(out.status.code(),Some(1));assert!(out.stdout.is_empty());
+        let error=String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(expected),"{expected}: {error}");
+    }
+    let out=command(&["link",input,"."]);
+    assert_eq!(out.status.code(),Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid output filename"));
+}

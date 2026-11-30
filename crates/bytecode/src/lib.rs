@@ -17,7 +17,11 @@ pub enum Instruction { Push(Value), Load(usize), Store(usize), Promote, Unary(Op
 pub struct HostSignature{pub name:String,pub params:Vec<Type>,pub result:Type}
 impl HostSignature{
     pub fn valid(&self)->bool{
-        !self.name.is_empty()&&self.name.len()<=256&&self.params.len()<=128&&self.name.split('.').all(|part|{
+        self.params.len()<=128&&Self::valid_name(&self.name)
+    }
+    /// Syntax and length shared by host signatures and explicit import bindings.
+    pub fn valid_name(name:&str)->bool{
+        !name.is_empty()&&name.len()<=256&&name.split('.').all(|part|{
             let mut b=part.bytes();b.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&b.all(|c|c.is_ascii_alphanumeric()||c==b'_')
         })
     }

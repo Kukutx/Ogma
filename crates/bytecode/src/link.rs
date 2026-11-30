@@ -15,7 +15,8 @@ pub struct ScopedBinding<'a>{pub importer:Importer,pub binding:Binding<'a>}
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
 enum Scope{Global,Local(Importer)}
 fn error(message:&str)->Diagnostic{Diagnostic::new(Span{start:0,end:0},message)}
-fn identifier(s:&str)->bool{
+/// Namespace prefix accepted by the linker and its command-line adapter.
+pub fn valid_namespace(s:&str)->bool{
     let mut bytes=s.bytes();
     s.len()<=256&&bytes.next().is_some_and(|b|b.is_ascii_alphabetic()||b==b'_')&&bytes.all(|b|b.is_ascii_alphanumeric()||b==b'_')
 }
@@ -43,7 +44,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
     let mut count=entry.bodies().len();
     let mut instructions=entry.instruction_count();
     for lib in libraries{
-        if !identifier(lib.namespace)||!namespaces.insert(lib.namespace){return Err(error("invalid or duplicate library namespace"));}
+        if !valid_namespace(lib.namespace)||!namespaces.insert(lib.namespace){return Err(error("invalid or duplicate library namespace"));}
         if lib.program.source_map().is_some()!=mapped{return Err(error("cannot link mixed mapped and unmapped modules"));}
         bases.push(count-1);
         count=count.checked_add(lib.program.bodies().len()-1).filter(|n|*n<=4096).ok_or_else(||error("linked body limit exceeded"))?;
@@ -54,6 +55,7 @@ fn link_impl<'a,'b>(entry:&Program,libraries:&[Library<'_>],bindings:impl Iterat
     let mut imports=BTreeMap::<Scope,BTreeMap<&str,(usize,&Body,usize)>>::new();
     let mut import_count=0usize;
     for (scope,binding) in bindings{
+        if !crate::HostSignature::valid_name(binding.import){return Err(error("invalid import binding name"));}
         if matches!(scope,Scope::Local(Importer::Library(i)) if i>=libraries.len()){return Err(error("invalid binding importer"));}
         let lib=libraries.get(binding.library).ok_or_else(||error("invalid binding library"))?;
         let body=lib.program.bodies().get(binding.function).filter(|b|b.result.is_some()).ok_or_else(||error("invalid binding function"))?;
@@ -238,6 +240,23 @@ mod dependency_cache_tests{
     use super::*;
     use crate::{Located,Type,Value,HostSignature};
     use std::sync::Arc;
+    #[test]fn invalid_import_names_are_rejected_at_public_link_boundary(){
+        let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
+        let limits=VerifyLimits::default();
+        let entry=Program::new(vec![loc(Instruction::Halt)],0,limits).unwrap();
+        let lib=Program::module(vec![
+            Body{name:"entry".into(),params:vec![],result:None,slots:0,code:vec![loc(Instruction::Halt)]},
+            Body{name:"f".into(),params:vec![],result:Some(Type::Int),slots:0,code:vec![loc(Instruction::Push(Value::Int(1))),loc(Instruction::Return)]},
+        ],limits).unwrap();
+        let libs=[Library{namespace:"lib",program:&lib}];
+        let long="a".repeat(257);
+        for import in ["","a..b","a/b",long.as_str()]{
+            let binding=Binding{import,library:0,function:1};
+            assert!(link(&entry,&libs,&[binding],limits).unwrap_err().message.contains("invalid import binding name"));
+            let binding=ScopedBinding{importer:Importer::Entry,binding:Binding{import,library:0,function:1}};
+            assert!(link_scoped(&entry,&libs,&[binding],limits).unwrap_err().message.contains("invalid import binding name"));
+        }
+    }
     #[test]fn link_preflight_counts_only_retained_data_and_rejects_expanded_names(){
         let loc=|instruction|Located{instruction,span:Span{start:0,end:0}};
         let limits=VerifyLimits::default();
