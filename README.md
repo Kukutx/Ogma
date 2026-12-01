@@ -109,3 +109,7 @@ cargo run --release -p ogma --example perf
 ```
 
 GitHub Actions runs a warnings-denied check, debug and release tests, the CLI examples and the perf example on Linux, macOS and Windows with the latest stable Rust, plus a check and test job on Rust 1.85.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option.
