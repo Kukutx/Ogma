@@ -78,7 +78,7 @@ fn transform_with_budget(program:&Program,limits:VerifyLimits,mut work:usize)->R
     verify_like(bodies,limits,program)
 }
 #[cfg(test)]
-mod tests{
+mod budget_tests{
     use super::*;
     use ogma_bytecode::{Located,Value,Type};
     use ogma_diagnostics::Span;
