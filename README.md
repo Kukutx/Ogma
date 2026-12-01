@@ -2,6 +2,7 @@
 A Rust-first embeddable language infrastructure, with a statically typed, expression-oriented language design.
 
 ## Build
+Rust 1.85 is the declared minimum toolchain. The Rust implementation replaces the legacy Go project retained in Git history; it is not a compatibility layer.
 ```sh
 cargo test --workspace
 cargo run -p ogma-cli -- run examples/demo.ogm
@@ -13,6 +14,7 @@ cargo run -p ogma-cli -- emit examples/demo.ogm
 - syntax: lexer, AST and parser.
 - bytecode: typed instruction representation, control-flow/stack verifier and backend interface.
 - compiler: semantic checking and bytecode generation.
+- optimizer: verified bytecode transformations and reusable control-flow/SSA analyses.
 - runtime: independently usable VM with explicit fuel, output, stack and slot limits.
 - ogma: public integration facade.
 - cli: bounded input and command-line adapter.
@@ -84,3 +86,6 @@ Independent artifacts can be linked with `ogma link main.ogmb linked.ogmb --libr
 Use `ogma build-compact main.ogm main.ogmb` to explicitly enable the compact optimization pipeline (dead stores, pure discarded operations, typed local-slot packing). Default `build-opt` behavior is unchanged.
 
 Static linking also accepts `--bind-from @entry IMPORT LIBRARY FUNCTION` or `--bind-from IMPORTER IMPORT LIBRARY FUNCTION` to bind a dependency only in one input artifact. Do not mix this with global `--bind` in the same link invocation.
+
+## Verification and repository portability
+CI checks debug and release builds/tests on Linux, macOS and Windows, runs CLI examples, and separately checks the declared minimum Rust toolchain on Linux. Workflow triggers are independent of the default branch name. Workspace dependencies use relative paths, and the `ogma` executable, package names, source extension `.ogm` and artifact extension `.ogmb` are independent of the repository name.

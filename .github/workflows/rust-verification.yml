@@ -1,15 +1,16 @@
 name: Rust verification
 on:
   push:
-    branches: [rust-rewrite, master]
+    branches: ['**']
   pull_request:
-    branches: [master]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   verify:
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
@@ -21,6 +22,7 @@ jobs:
           RUSTFLAGS: -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace --release
+      - run: cargo test --workspace --release
       - run: cargo run -p ogma-cli -- check examples/demo.ogm
       - run: cargo run -p ogma-cli -- emit examples/demo.ogm
       - run: cargo run -p ogma-cli -- run examples/demo.ogm
@@ -38,3 +40,13 @@ jobs:
       - run: cargo run -p ogma-cli -- build-opt examples/arrays.ogm arrays.ogmb
       - run: cargo run -p ogma-cli -- exec arrays.ogmb
       - run: cargo run --release -p ogma --example perf
+  minimum-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 check --workspace --all-targets
+      - run: cargo +1.85.0 test --workspace
