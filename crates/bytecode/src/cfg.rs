@@ -71,11 +71,38 @@ impl Graph{
     pub fn block_at(&self,pc:usize)->Option<usize>{self.block_at.get(pc).copied()}
     /// Reachability rejects fallthrough past the end only when reachable.
     pub fn reachable(&self)->Result<Vec<bool>,Diagnostic>{
-        let mut seen=vec![false;self.blocks.len()];let mut queue=vec![0];seen[0]=true;
+        let mut work=MAX_GRAPH_WORK;
+        self.reachable_with_remaining(&mut work)
+    }
+    /// Admit the dense result index, then charge each visited block and
+    /// outgoing edge. No partial reachability mask is returned on failure.
+    pub fn reachable_with_remaining(&self,remaining:&mut usize)->Result<Vec<bool>,Diagnostic>{
+        let allowance=(*remaining).min(MAX_GRAPH_WORK);
+        let mut work=allowance;
+        let result=self.reachable_impl(&mut work);
+        *remaining-=allowance-work;
+        result
+    }
+    fn reachable_impl(&self,work:&mut usize)->Result<Vec<bool>,Diagnostic>{
+        let error=|s:&str|Diagnostic::new(Span{start:0,end:0},s);
+        let exhausted=||error("reachability work limit exceeded");
+        let n=self.blocks.len();
+        *work=work.checked_sub(n).ok_or_else(exhausted)?;
+        let mut seen=Vec::new();
+        seen.try_reserve_exact(n).map_err(|_|error("reachability index capacity exceeded"))?;
+        seen.resize(n,false);
+        let mut queue=Vec::new();
+        queue.try_reserve(1).map_err(|_|error("reachability worklist capacity exceeded"))?;
+        queue.push(0);seen[0]=true;
         while let Some(id)=queue.pop(){
+            *work=work.checked_sub(1).ok_or_else(exhausted)?;
             for pc in self.blocks[id].successors.into_iter().flatten(){
-                let next=self.block_at(pc).ok_or_else(||Diagnostic::new(Span{start:0,end:0},"control flow falls off program"))?;
-                if !seen[next]{seen[next]=true;queue.push(next);}
+                *work=work.checked_sub(1).ok_or_else(exhausted)?;
+                let next=self.block_at(pc).ok_or_else(||error("control flow falls off program"))?;
+                if !seen[next]{
+                    queue.try_reserve(1).map_err(|_|error("reachability worklist capacity exceeded"))?;
+                    seen[next]=true;queue.push(next);
+                }
             }
         }
         Ok(seen)
@@ -329,6 +356,23 @@ mod dominance_tests{
     use crate::Value;
     fn graph(ops:Vec<Instruction>)->Graph{
         Graph::build(&ops.into_iter().map(|instruction|Located{instruction,span:Span{start:0,end:0}}).collect::<Vec<_>>()).unwrap()
+    }
+    #[test]fn reachability_charges_dense_index_and_only_visited_edges(){
+        use Instruction::*;
+        let g=graph(vec![Jump(2),Halt,Halt,Halt]);
+        let mut short=3;
+        assert!(g.reachable_with_remaining(&mut short).is_err());assert_eq!(short,3);
+        let mut exact=14;
+        for _ in 0..2{
+            assert_eq!(g.reachable_with_remaining(&mut exact).unwrap(),vec![true,false,true,false]);
+        }
+        assert_eq!(exact,0);
+        let mut short=6;
+        assert!(g.reachable_with_remaining(&mut short).is_err());assert_eq!(short,0);
+        let invalid=graph(vec![Push(Value::Int(1))]);
+        let mut work=3;
+        assert!(invalid.reachable_with_remaining(&mut work).unwrap_err().message.contains("falls off"));
+        assert_eq!(work,0);
     }
     #[test]fn diamond_loop_and_unreachable_blocks(){
         use Instruction::*;

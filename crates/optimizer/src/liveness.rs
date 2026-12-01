@@ -37,13 +37,12 @@ fn analyze_mode(body:&Body,work:&mut usize,reachable_only:bool)->Option<(Graph,V
     let blocks=graph.blocks();let words=body.slots.div_ceil(64);
     let count=blocks.len();
     if count>MAX_WORDS{return None;}
-    // This charge covers the separate active-block mask, not the graph.
-    charge(work,count)?;
     let active=if reachable_only{
-        // Reachability visits each block and at most two outgoing edges.
-        charge(work,count.checked_mul(3)?)?;
-        graph.reachable().ok()?
-    }else{vec![true;count]};
+        graph.reachable_with_remaining(work).ok()?
+    }else{
+        charge(work,count)?;
+        vec![true;count]
+    };
     let active_count=active.iter().filter(|&&a|a).count();
     let cells=active_count.checked_mul(words)?;
     if cells>MAX_WORDS{return None;}
