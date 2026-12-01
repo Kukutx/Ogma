@@ -1,6 +1,6 @@
 use ogma::{compile, run, parser::Value};
 #[test]
-fn legacy_program_and_promotion() {
+fn block_bindings_and_numeric_promotion() {
     let result = run("{let x = 1; let y = 3.14; let c: float = x + y; let d = x + y + c; print(d);}", 1000).unwrap();
     let Value::Float(v) = result.output[0] else { panic!("expected float") };
     assert!((v - 8.28).abs() < 1e-10);
