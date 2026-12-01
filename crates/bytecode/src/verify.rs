@@ -15,6 +15,29 @@ impl State{
         self.initialized[index/64]|=1u64<<(index%64);
     }
     fn words(&self)->usize{self.initialized.len()+self.stack.len()}
+    fn copy(&self,loc:&crate::Located)->Result<Self,Diagnostic>{
+        fn copied<T:Copy>(source:&[T],loc:&crate::Located)->Result<Vec<T>,Diagnostic>{
+            let mut out=Vec::new();
+            out.try_reserve_exact(source.len()).map_err(|_|Diagnostic::new(loc.span,"type analysis storage capacity exceeded"))?;
+            out.extend_from_slice(source);Ok(out)
+        }
+        Ok(Self{initialized:copied(&self.initialized,loc)?,stack:copied(&self.stack,loc)?})
+    }
+    fn push(&mut self,ty:Type,limit:usize,loc:&crate::Located)->Result<(),Diagnostic>{
+        check_stack_growth(self.initialized.len(),self.stack.len(),limit,loc)?;
+        self.stack.try_reserve(1).map_err(|_|Diagnostic::new(loc.span,"type analysis storage capacity exceeded"))?;
+        self.stack.push(ty);Ok(())
+    }
+}
+// The retained-state ceiling alone does not bound a long straight-line
+// block's temporary stack. Enforce both the caller limit and the scratch
+// payload ceiling before any growth, even with custom VerifyLimits.
+fn check_stack_growth(words:usize,stack:usize,limit:usize,loc:&crate::Located)->Result<(),Diagnostic>{
+    let next=stack.checked_add(1).filter(|n|*n<=limit)
+        .ok_or_else(||Diagnostic::new(loc.span,"stack limit exceeded"))?;
+    words.checked_add(next).filter(|n|*n<=MAX_STATE_WORDS)
+        .ok_or_else(||Diagnostic::new(loc.span,"type analysis memory limit exceeded"))?;
+    Ok(())
 }
 fn charge(work:&mut usize,n:usize,loc:&crate::Located)->Result<(),Diagnostic>{
     *work=work.checked_sub(n).ok_or_else(||Diagnostic::new(loc.span,"type analysis work limit exceeded"))?;
@@ -57,17 +80,17 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
         let start=blocks[id].start;let end=blocks[id].end;
         let saved=states[id].as_ref().expect("queued block has state");
         charge(work,saved.words()+1,&code[start])?;
-        let mut state=saved.clone();
+        let mut state=saved.copy(&code[start])?;
         let successors=blocks[id].successors;
         for loc in &code[start..end]{
             charge(work,1,loc)?;
             let err=|s:&str|Diagnostic::new(loc.span,s);
             let pop=|s:&mut State|s.stack.pop().ok_or_else(||err("invalid stack effect"));
             match &loc.instruction{
-                Push(v)=>state.stack.push(v.ty()),
+                Push(v)=>state.push(v.ty(),limits.stack,loc)?,
                 Load(i)=>{
                     if !state.contains(*i){return Err(err("local not definitely initialized"));}
-                    state.stack.push(slot_types[*i].ok_or_else(||err("local type missing"))?);
+                    state.push(slot_types[*i].ok_or_else(||err("local type missing"))?,limits.stack,loc)?;
                 }
                 Store(i)=>{
                     let ty=pop(&mut state)?;
@@ -76,28 +99,28 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                 }
                 Promote=>{
                     if pop(&mut state)?!=Type::Int{return Err(err("invalid promotion type"));}
-                    state.stack.push(Type::Float);
+                    state.push(Type::Float,limits.stack,loc)?;
                 }
-                Unary(op)=>{let t=pop(&mut state)?;state.stack.push(types::unary(*op,t).ok_or_else(||err("invalid unary operand type"))?);}
-                Binary(op)=>{let b=pop(&mut state)?;let a=pop(&mut state)?;state.stack.push(types::binary(*op,a,b).ok_or_else(||err("invalid binary operand types"))?);}
+                Unary(op)=>{let t=pop(&mut state)?;state.push(types::unary(*op,t).ok_or_else(||err("invalid unary operand type"))?,limits.stack,loc)?;}
+                Binary(op)=>{let b=pop(&mut state)?;let a=pop(&mut state)?;state.push(types::binary(*op,a,b).ok_or_else(||err("invalid binary operand types"))?,limits.stack,loc)?;}
                 MakeArray(element,n)=>{
                     charge(work,*n,loc)?;
                     for _ in 0..*n{if pop(&mut state)?!=element.ty(){return Err(err("array element type mismatch"));}}
-                    state.stack.push(Type::Array(*element));
+                    state.push(Type::Array(*element),limits.stack,loc)?;
                 }
                 MakeNestedArray(element,n)=>{
                     charge(work,*n,loc)?;
                     for _ in 0..*n{if pop(&mut state)?!=*element{return Err(err("array element type mismatch"));}}
-                    state.stack.push(Type::array_of(*element).ok_or_else(||err("invalid nested array type"))?);
+                    state.push(Type::array_of(*element).ok_or_else(||err("invalid nested array type"))?,limits.stack,loc)?;
                 }
                 Index=>{
                     if pop(&mut state)?!=Type::Int{return Err(err("array index must be int"));}
                     let element=pop(&mut state)?.array_element().ok_or_else(||err("index requires array"))?;
-                    state.stack.push(element);
+                    state.push(element,limits.stack,loc)?;
                 }
                 Length=>{
                     if pop(&mut state)?.array_element().is_none(){return Err(err("len requires array"));}
-                    state.stack.push(Type::Int);
+                    state.push(Type::Int,limits.stack,loc)?;
                 }
                 Jump(_)=>{break;}
                 JumpFalse(_)=>{
@@ -110,7 +133,7 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                     for ty in sig.params.iter().rev(){
                         if pop(&mut state)?!=*ty{return Err(err("host argument type mismatch"));}
                     }
-                    state.stack.push(sig.result);
+                    state.push(sig.result,limits.stack,loc)?;
                 }
                 Call(i)=>{
                     let callee=&bodies[*i];
@@ -118,7 +141,7 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                     for ty in callee.params.iter().rev(){
                         if pop(&mut state)?!=*ty{return Err(err("call argument type mismatch"));}
                     }
-                    state.stack.push(callee.result.ok_or_else(||err("call target has no return type"))?);
+                    state.push(callee.result.ok_or_else(||err("call target has no return type"))?,limits.stack,loc)?;
                 }
                 Return=>{
                     if Some(pop(&mut state)?)!=body.result{return Err(err("return type mismatch"));}
@@ -131,7 +154,6 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
                 }
                 Trap=>return Err(err("reachable missing return")),
             }
-            if state.stack.len()>limits.stack{return Err(err("stack limit exceeded"));}
             max_stack=max_stack.max(state.stack.len());
 
         }
@@ -151,7 +173,7 @@ pub(crate) fn verify(body:&Body,bodies:&[Body],limits:VerifyLimits,work:&mut usi
             }else{
                 retained=retained.checked_add(state.words()).filter(|n|*n<=MAX_STATE_WORDS)
                     .ok_or_else(||Diagnostic::new(loc.span,"type analysis memory limit exceeded"))?;
-                states[next]=Some(state.clone());true
+                states[next]=Some(state.copy(loc)?);true
             };
             if changed&&!queued[next]{
                 pending.try_reserve(1).map_err(|_|Diagnostic::new(loc.span,"type analysis worklist capacity exceeded"))?;
@@ -181,6 +203,20 @@ mod admission_tests{
         let mut exact=4*count+2;
         assert_eq!(verify(&body,core::slice::from_ref(&body),limits,&mut exact),Ok((0,vec![])));
         assert_eq!(exact,0);
+    }
+    #[test]fn temporary_operand_growth_is_admitted_before_mutation(){
+        let loc=Located{instruction:Instruction::Halt,span:Span{start:7,end:8}};
+        assert!(check_stack_growth(MAX_STATE_WORDS-1,0,usize::MAX,&loc).is_ok());
+        let e=check_stack_growth(MAX_STATE_WORDS-1,1,usize::MAX,&loc).unwrap_err();
+        assert_eq!(e.span,loc.span);assert!(e.message.contains("memory limit"));
+        assert!(check_stack_growth(0,usize::MAX,usize::MAX,&loc).unwrap_err().message.contains("stack limit"));
+        let mut state=State{initialized:vec![1],stack:vec![Type::Int]};
+        assert!(state.push(Type::Bool,1,&loc).is_err());
+        assert_eq!(state.stack,[Type::Int]);
+        let mut copy=state.copy(&loc).unwrap();
+        copy.push(Type::Bool,2,&loc).unwrap();copy.initialized[0]=0;
+        assert_eq!(state.stack,[Type::Int]);assert_eq!(state.initialized,[1]);
+        assert_eq!(copy.stack,[Type::Int,Type::Bool]);
     }
     #[test]fn dense_analysis_storage_rejects_unrepresentable_capacity(){
         let loc=Located{instruction:Instruction::Halt,span:Span{start:0,end:0}};
